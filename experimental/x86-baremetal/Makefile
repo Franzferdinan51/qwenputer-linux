@@ -1,24 +1,48 @@
-NASM    := nasm
-LD      := ld
-OBJCOPY := objcopy
+# --- Cross-platform toolchain detection ---
+# Linux  : GNU binutils (ld, objcopy) supports all ELF and linker-script flags natively.
+# macOS  : Apple ld/objcopy only targets Mach-O; use LLVM (ld.lld, llvm-objcopy) or mold.
+UNAME_S := $(shell uname -s)
+
+ifeq ($(UNAME_S),Darwin)
+  LLVM_BIN := $(firstword \
+    $(wildcard /opt/homebrew/opt/llvm/bin) \
+    $(wildcard /usr/local/opt/llvm/bin) \
+    $(wildcard /opt/local/libexec/llvm-devel/bin) \
+    $(wildcard /opt/local/libexec/llvm-21/bin) \
+    $(wildcard /opt/local/libexec/llvm-19/bin) \
+    $(wildcard /opt/local/libexec/llvm-18/bin) \
+    $(wildcard /opt/local/libexec/llvm-17/bin) \
+    $(patsubst %/,%,$(dir $(shell command -v ld.lld 2>/dev/null))) \
+  )
+  OS_LD   := $(if $(LLVM_BIN),$(LLVM_BIN)/ld.lld,ld.lld)
+  OBJCOPY := $(if $(LLVM_BIN),$(LLVM_BIN)/llvm-objcopy,llvm-objcopy)
+  LD      := $(if $(shell command -v mold 2>/dev/null),mold,$(OS_LD))
+else
+  LD      := ld
+  OBJCOPY := objcopy
+  OS_LD   := ld
+endif
+
+NASM := nasm
 
 LDFLAGS := --gc-sections -s -z noexecstack -z noseparate-code
 BUILD   := build
 
 # Portable defaults (override on CLI, e.g. make inference FAST_Q8=0)
 FAST_Q8 ?= 1
+AVX1    ?= 0
 MODEL   ?= models/qwen3-0.6b-q8_0.asmbin
 DATA    ?= data/tinyshakespeare.txt
 SMP     ?= 16
 RAM     ?= 2G
 CMDLINE ?=
 
-# Stamp file tracks FAST_Q8 compile-time toggle so toggling rebuilds cleanly
-FAST_Q8_STAMP := $(BUILD)/.fast_q8_$(FAST_Q8)
+# Stamp file tracks FAST_Q8 / AVX1 compile-time toggles so toggling rebuilds cleanly
+FAST_Q8_STAMP := $(BUILD)/.cfg_q8_$(FAST_Q8)_avx1_$(AVX1)
 
 # --- Shared x86-64 NASM modules ---
 SHARED_DIR := shared
-AFLAGS     := -f elf64 -DFAST_Q8=$(FAST_Q8) -I$(SHARED_DIR)/
+AFLAGS     := -f elf64 -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -I$(SHARED_DIR)/
 
 # --- Phase 1: Qwen3-0.6B Linux Inference Engine (12 KB static ELF) ---
 P1_DIR  := 01-qwen3-inference
@@ -48,12 +72,13 @@ OS_BUILD   := $(BUILD)/os
 OS_ELF64   := $(OS_BUILD)/asm-llm-os.elf64
 OS_ELF     := $(BUILD)/asm-llm-os.elf
 OS_ISO     := $(BUILD)/asm-llm-os.iso
-OS_AFLAGS  := -f elf64 -DBARE_METAL -DFAST_Q8=$(FAST_Q8) -I$(SHARED_DIR)/ -I$(P2_DIR)/
+OS_AFLAGS  := -f elf64 -DBARE_METAL -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -I$(SHARED_DIR)/ -I$(P2_DIR)/
 OS_LDFLAGS := -m elf_x86_64 -T $(P2_DIR)/linker.ld --gc-sections -s -z max-page-size=0x1000 -z noexecstack
 
 OS_OBJS := \
 	$(OS_BUILD)/boot.o \
 	$(OS_BUILD)/drivers.o \
+	$(OS_BUILD)/fbcon.o \
 	$(OS_BUILD)/runtime.o \
 	$(OS_BUILD)/smp.o \
 	$(OS_BUILD)/kernel.o \
@@ -79,7 +104,7 @@ TRAIN_OBJS := \
 	$(TRAIN_BUILD)/tui.o \
 	$(TRAIN_BUILD)/main.o
 
-.PHONY: all inference test-math check os os-check os-iso os-run train train-check check-all clean
+.PHONY: all inference test-math check os os-check os-iso os-run isa-check train train-check check-all clean
 
 all: inference $(TEST) os train
 
@@ -92,12 +117,12 @@ $(BUILD):
 	mkdir -p $(BUILD)
 
 $(FAST_Q8_STAMP): | $(BUILD)
-	rm -f $(BUILD)/.fast_q8_* && touch $@
+	rm -f $(BUILD)/.cfg_* $(BUILD)/.fast_q8_* && touch $@
 
-$(BUILD)/%.o: $(SHARED_DIR)/%.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(BUILD)
+$(BUILD)/%.o: $(SHARED_DIR)/%.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(FAST_Q8_STAMP) | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
-$(BUILD)/main.o: $(P1_DIR)/main.asm $(SHARED_DIR)/constants.inc | $(BUILD)
+$(BUILD)/main.o: $(P1_DIR)/main.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(FAST_Q8_STAMP) | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
 $(BUILD)/test_math.o: $(P1_DIR)/test_math.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(BUILD)
@@ -119,13 +144,15 @@ check: $(TARGET)
 $(OS_BUILD):
 	mkdir -p $(OS_BUILD)
 
-$(OS_BUILD)/%.o: $(P2_DIR)/%.asm $(P2_DIR)/os_constants.inc $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
+$(OS_BUILD)/%.o: $(P2_DIR)/%.asm $(P2_DIR)/os_constants.inc $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
-$(OS_BUILD)/math.o: $(SHARED_DIR)/math.asm | $(OS_BUILD)
+$(OS_BUILD)/fbcon.o: $(P2_DIR)/font8x8.inc
+
+$(OS_BUILD)/math.o: $(SHARED_DIR)/math.asm $(SHARED_DIR)/isa.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
-$(OS_BUILD)/matmul.o: $(SHARED_DIR)/matmul.asm $(FAST_Q8_STAMP) | $(OS_BUILD)
+$(OS_BUILD)/matmul.o: $(SHARED_DIR)/matmul.asm $(SHARED_DIR)/isa.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
 $(OS_BUILD)/tokenizer.o: $(SHARED_DIR)/tokenizer.asm $(SHARED_DIR)/constants.inc | $(OS_BUILD)
@@ -138,7 +165,7 @@ $(OS_BUILD)/transformer_lfm3.o: $(SHARED_DIR)/transformer_lfm3.asm $(SHARED_DIR)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
 $(OS_ELF64): $(OS_OBJS) $(P2_DIR)/linker.ld
-	$(LD) $(OS_LDFLAGS) $(OS_OBJS) -o $@
+	$(OS_LD) $(OS_LDFLAGS) $(OS_OBJS) -o $@
 
 $(OS_ELF): $(OS_ELF64)
 	$(OBJCOPY) -O elf32-i386 $< $@
@@ -156,6 +183,15 @@ os-check: $(OS_ELF)
 os-iso: $(OS_ELF)
 	bash scripts/mkiso.sh "$(OS_ELF)" "$(MODEL)" "$(OS_ISO)" '$(CMDLINE)'
 
+# Scan built Phase 1 / Phase 2 binaries for instructions outside AVX1 (use with AVX1=1)
+# need-avx1 comes first, so a run without AVX1=1 stops before it rebuilds anything
+isa-check: need-avx1 $(TARGET) $(OS_ELF)
+	python3 scripts/check_isa.py $(TARGET) $(OS_ELF)
+
+.PHONY: need-avx1
+need-avx1:
+	@test "$(AVX1)" = 1 || { echo "isa-check needs AVX1=1 (it scans the AVX1 binaries)" >&2; exit 2; }
+
 os-run: $(OS_ELF)
 	qemu-system-x86_64 -enable-kvm -cpu host -m $(RAM) -smp $(SMP) \
 		-kernel $(OS_ELF) -initrd "$(MODEL)" \
@@ -172,6 +208,12 @@ $(TRAIN_TARGET): $(TRAIN_OBJS)
 	$(LD) $(LDFLAGS) $(TRAIN_OBJS) -o $@
 
 train: $(TRAIN_TARGET)
+
+# Phase 3 has its own AVX2 + FMA kernels; an AVX1 math.o would make a mixed, untested trainer
+$(TRAIN_TARGET): | avx1-guard
+.PHONY: avx1-guard
+avx1-guard:
+	@test "$(AVX1)" != 1 || { echo "Phase 3 (train) has no AVX1 build; build it without AVX1=1" >&2; exit 2; }
 
 train-check: $(TRAIN_TARGET)
 	ls -la $(TRAIN_TARGET)

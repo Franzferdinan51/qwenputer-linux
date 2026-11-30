@@ -9,6 +9,7 @@ bits 64
 default rel
 
 %include "constants.inc"
+%include "isa.inc"
 
 extern g_ctx
 extern sys_openat_wr
@@ -49,7 +50,7 @@ _start:
     lea     rax, [rel def_prompt]
     mov     [rel opt_prompt], rax
     mov     qword [rel opt_max_tok], 128
-    mov     qword [rel opt_threads], 32
+    mov     qword [rel opt_threads], 0  ; 0 = auto-detect available CPUs
     mov     qword [rel opt_ctx_len], 2048
     mov     dword [rel opt_think], 0
     mov     dword [rel opt_raw], 0
@@ -110,6 +111,9 @@ _start:
     jae     .usage
     mov     rdi, [r13 + rbx*8]
     call    parse_u64
+    mov     ecx, MAX_GEN_TOKENS         ; capacity of CTX_BUF_GEN
+    cmp     rax, rcx
+    cmova   rax, rcx
     mov     [rel opt_max_tok], rax
     jmp     .arg_next
 
@@ -279,6 +283,7 @@ _start:
     ; Start thread pool
     mov     rdi, [rel opt_threads]
     call    tp_init
+    mov     [rel opt_threads], rax
 
     lea     rbp, [rel g_ctx]
     cmp     dword [rel opt_chat], 0
@@ -986,12 +991,16 @@ msg_think_off:  db "[mode] think=0", 10, 0
 msg_err_model:  db "error: failed to load .asmbin model", 10, 0
 msg_err_prompt: db "error: empty prompt", 10, 0
 msg_usage:
+%if AVX1
+    db "asm-llm (pure x86-64 AVX1 Qwen3-0.6B Q8_0, zero libc)", 10
+%else
     db "asm-llm (pure x86-64 AVX2/FMA Qwen3-0.6B Q8_0, zero libc)", 10
+%endif
     db "Usage: asm-llm -m <model.asmbin> [options]", 10
     db "  -m <path>            Path to .asmbin model (required)", 10
     db "  -p <prompt>          Prompt text (default: Hello!)", 10
     db "  -n <max_tokens>      Max generated tokens (default: 128)", 10
-    db "  -t <threads>         Thread count (default: 32)", 10
+    db "  -t <threads>         Thread count (default: auto)", 10
     db "  -c <ctx_len>         Max context / KV cache length (default: 2048)", 10
     db "  --chat               Interactive multi-turn chat (preserves KV-cache)", 10
     db "  --think              Enable Qwen3 <think> reasoning mode", 10

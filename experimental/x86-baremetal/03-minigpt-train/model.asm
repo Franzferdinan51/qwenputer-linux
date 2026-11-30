@@ -550,12 +550,6 @@ gpt_free:
 .f_toks:
     mov     rdi, [rbx + TRN_TOK_IDS]
     test    rdi, rdi
-    jz      .f_data
-    mov     rsi, [rbx + TRN_DATA_SIZE]
-    call    sys_munmap
-.f_data:
-    mov     rdi, [rbx + TRN_DATA_MMAP]
-    test    rdi, rdi
     jz      .done
     mov     rsi, [rbx + TRN_DATA_SIZE]
     call    sys_munmap
@@ -1568,11 +1562,7 @@ gpt_sample:
 .p_map:
 
     ; Map byte -> token ID via byte_to_id[byte]
-    movzx   eax, byte [rbx + TRN_BYTE_TO_ID + r15]
-    cmp     eax, 0xFF
-    jne     .p_id_ok
-    xor     eax, eax                    ; fallback to token 0
-.p_id_ok:
+    BYTE_TO_TOKEN eax, r15
     cmp     r13, 4096
     jae     .p_lp
     mov     [r12 + r13*4], eax
