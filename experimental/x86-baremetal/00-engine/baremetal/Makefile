@@ -29,14 +29,21 @@ build/ga102_blobs.inc: tests/extract_ga102_blobs.py | build
 NET_DEPS := $(wildcard hal/*.inc drivers/net_e1000/*.inc net/*.inc)
 OS_DEPS := $(wildcard os/*.inc)
 
+# QWENPUTER PATCH P2 (see ../PATCHES.md): loader.asm hand-rolls its PE
+# headers; the two absolute label stores in reloc_page/data_page are
+# correct (verified: reloc block RVA + entry pointer land exactly), but
+# NASM >= 2.16.03 flags them reloc-abs-* and -Werror makes that fatal.
+# Demote only those two classes, only for the loader builds.
+LOADER_WFLAGS := -w-error=reloc-abs-dword -w-error=reloc-abs-qword
+
 build/BOOTX64.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* tests/*.inc) $(NET_DEPS) build/manifest.inc build/ga102_blobs.inc
-	nasm -Wall -Werror $(NASMFLAGS) -f bin $< -o $@
+	nasm -Wall -Werror $(LOADER_WFLAGS) $(NASMFLAGS) -f bin $< -o $@
 
 qwen35/build/qwen35_bm.bin: qwen35/bm_qwen35_main.asm qwen35/bm_qwen35.ld $(wildcard ../kernels/$(GPU_ISA)/qwen35-moe/*.asm ../kernels/$(GPU_ISA)/qwen35-moe/*.inc)
 	$(MAKE) -C qwen35 GPU_ISA=$(GPU_ISA)
 
 build/BOOTX64_QWEN35.EFI: loader.asm $(wildcard *.inc ui/*.inc $(DRV_DIR)/* tests/*.inc) $(NET_DEPS) $(OS_DEPS) qwen35/build/qwen35_bm.bin build/manifest.inc build/ga102_blobs.inc
-	nasm -Wall -Werror $(BAREMETAL_DEFINES) $(NASMFLAGS) -f bin $< -o $@
+	nasm -Wall -Werror $(LOADER_WFLAGS) $(BAREMETAL_DEFINES) $(NASMFLAGS) -f bin $< -o $@
 
 qwen35-efi: build/BOOTX64_QWEN35.EFI
 
