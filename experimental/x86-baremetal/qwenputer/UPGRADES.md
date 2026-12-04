@@ -1,5 +1,37 @@
 # Qwenputer-X86 — upgrade log & roadmap
 
+## Shipped in v1.4 (2026-12-04) — llm.asm 8696d42 full sync + Qwen4 engine
+
+Upstream jumped from 02ac969 to 8696d42: a whole new `00-engine/` tree
+(bare-metal SM86 GPU engine + UEFI OS; flagship Qwen4-35B-A3B in two
+GGUFs — see `QWEN4.md`) plus deep changes to the shared core. This
+release lands all of it:
+
+- **`00-engine/` imported whole** (249 files) and now **builds 6/6**:
+  two upstream bugs fixed as documented patches (`PATCHES.md` P1/P2) —
+  the legacy `asm-llm-gpu-os` NASM failure and the EFI loader's
+  `-Werror` reloc-abs failure. Both EFIs (`BOOTX64.EFI`,
+  `BOOTX64_QWEN35.EFI`) build against hash-pinned payloads (our own
+  Qwen3-0.6B `.asmbin` *is* upstream's pinned model file; the GSP
+  firmware came from NVIDIA's official 610.43.02 package and matches
+  its pin), and an ISO packs end-to-end. Booting remains SM86-only —
+  no such GPU on the fleet, so GPU numbers stay upstream-claimed.
+- **Shared core merged to 8696d42** (24 files: 19 verbatim, 5 hand-
+  merged 3-way): Q4_0/Q4_K `.asmbin` v4 support, paged KV cache,
+  batched prefill, pretok, ctxshift, usb2ps2, the `/status` + `/more`
+  + multi-session REPL, UEFI fbcon loader. The LFM3 layer survives
+  intact — its collisions with the rework (header namespace, CTX
+  layout, model_check, batched prefill, an arena block stranded inside
+  `%ifdef QWEN35`) are resolved and documented as `PATCHES.md` P3.
+- **Gates, all on Robin KVM**: Qwen3-0.6B 16/16 serial + qpcalc oracle
+  + chat 51.7 tok/s; LFM3-1.7B 16/16 serial + agent pack, Phase-1 raw
+  completion token-identical to the v1.3 parity reference; 00-engine
+  CPU suites 3/3; Phase-1/Phase-3/Zero-App builds clean.
+- **Tooling**: `qwenputer/check_all.sh` runs every check above in one
+  command (`QP_KVM=1` for the KVM gates, `QP_*` env for the EFI leg).
+  `run_robin_lfm3_checks.sh` now builds the OS itself instead of
+  testing whatever stale ELF was lying in `build/`.
+
 ## Shipped in v1.3 (2026-11-25, late) — second architecture: LFM3-1.7B
 
 The kernel is now multi-arch. `.asmbin` v3 + `FLAG_LFM3` routes

@@ -3,9 +3,13 @@
 This directory is upstream [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm)
 (MIT) imported whole — shared asm core, Phase 1 inference,
 Phase 2 bare-metal OS, Phase 3 trainer — plus the Qwenputer computer layer.
-Upstream pins: `01/`–`06/` + `shared/` at commit `02ac969`; the new
-`00-engine/` tree (bare-metal GPU engine, Qwen4-35B-A3B) at commit
-`8696d428e0651869cdb9eac4926c1e67c18d605e` — see `qwenputer/QWEN4.md`.
+Upstream pin: **everything** (`00-engine/`, `01/`–`06/`, `shared/`) at
+commit `8696d428e0651869cdb9eac4926c1e67c18d605e` (2026-12-04 sync;
+`00-engine/` is the bare-metal GPU engine with Qwen4-35B-A3B — see
+`qwenputer/QWEN4.md`). Deliberate divergences from upstream (two
+upstream bugs fixed, the LFM3 coexistence patches) are listed in
+[`PATCHES.md`](PATCHES.md). One-command verification of the whole
+tree: `qwenputer/check_all.sh` (add `QP_KVM=1` for the KVM gates).
 
 **Start with [`qwenputer/README.md`](qwenputer/README.md)** for what was added
 (`/calc`, RAM filesystem, `/info`, host agent bridge + scheduler), how to
