@@ -35,6 +35,17 @@ parked, the desktop says so.
   resolved model + family. The backend **never loads a model**.
   (The guest circuit itself is architecture-bound to its in-weights
   Qwen3.5-family computer and does not change.)
+- **Agent brain** — the guest's own agent (agentshell / hermes-agent /
+  ask) thinks through the QWEN: coprocessor, whose host backend is
+  liveterm's `--backend builtin` (qwenbackend.py): an LM Studio model
+  resolved at liveterm startup, `QWEN_MODEL` pinning an exact id and
+  `QWEN_FAMILY` the family. The Mac deploy pins it to the loaded
+  Qwen4 (`QWEN_MODEL=qwen4-35b-a3b`), so the agent is powered by the
+  same Qwen4-first brain as chat; liveterm's `/api/stats` reports the
+  resolved id as `backend_model`, and the desktop's `/api/status`
+  surfaces it as `agent_brain` (model + family), exactly like the
+  chat `seat`. The guest CPU circuit itself remains the in-weights
+  Qwen3.5-family computer — that is architecture, not a setting.
 - **Apps** — the launcher lists only what is installed on the
   Qwenputer (standing rule): **live terminal, ask, hermes-agent,
   notebook (nb), calc**, plus dynamic sections from the mirror —

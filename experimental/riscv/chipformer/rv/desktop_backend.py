@@ -551,6 +551,21 @@ class DesktopApp:
             term_up = bool(self.term.up())
         except Exception:
             pass
+        # The guest agent's brain: the model liveterm's QWEN:
+        # coprocessor backend resolved at ITS startup (builtin
+        # backend, QWEN_MODEL/QWEN_FAMILY knobs in qwenbackend.py).
+        # Reported the same way as the chat seat; None when liveterm
+        # is down or its backend carries no model (echo/off).
+        agent_model = None
+        if term_up:
+            try:
+                st = self.term.stats() or {}
+                agent_model = st.get("backend_model")
+            except Exception:
+                agent_model = None
+        agent_brain = {"model": agent_model,
+                       "family": seat_family(agent_model),
+                       "source": "liveterm QWEN: coprocessor backend"}
         store_present = self.store.root.is_dir()
         guest = {"state": "unknown", "terminal_up": term_up,
                  "store_present": store_present}
@@ -593,6 +608,7 @@ class DesktopApp:
             "seat": {"model": seat_model, "error": seat_err,
                      "family": seat_family(seat_model),
                      "backend": load_seat_settings().get("backend_url")},
+            "agent_brain": agent_brain,
             "guest": guest,
             "tok_s": tok_s,
             "chat_open": getattr(self.chat, "open_streams", 0),

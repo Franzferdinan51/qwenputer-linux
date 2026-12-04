@@ -303,8 +303,15 @@ def main() -> int:
                 with mt.lock:
                     steps = int(getattr(mt.m, "steps", 0) or 0)
                     outb = len(getattr(mt.m, "out", b"") or b"")
+                    # the model powering the guest's QWEN: coprocessor
+                    # (the guest agent's brain) - the desktop's
+                    # /api/status reports it as agent_brain.
+                    bmodel = getattr(
+                        getattr(mt.m, "on_qwen_prompt", None),
+                        "model", None)
                 body = json.dumps(
-                    {"steps": steps, "out_bytes": outb}).encode()
+                    {"steps": steps, "out_bytes": outb,
+                     "backend_model": bmodel}).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))

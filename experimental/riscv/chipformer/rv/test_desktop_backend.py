@@ -36,7 +36,8 @@ class FakeTerm:
         return {"data": self.buf[since:], "until": len(self.buf)}
 
     def stats(self):
-        return {"steps": 12345, "out_bytes": len(self.buf)}
+        return {"steps": 12345, "out_bytes": len(self.buf),
+                "backend_model": "qwen4-35b-a3b-fake"}
 
     def send_input(self, data):
         if not self._up:
@@ -123,6 +124,16 @@ class BackendTest(unittest.TestCase):
             self.assertIn(k, j)
         self.assertTrue(j["guest"]["store_present"])
         self.assertEqual(j["extra"], {"test": True})
+
+    def test_status_agent_brain(self):
+        # the guest agent's brain is reported like the chat seat:
+        # model + family, sourced from liveterm's backend stats.
+        code, j = req("GET", self.base + "/api/status")
+        self.assertEqual(code, 200)
+        self.assertIn("agent_brain", j)
+        self.assertEqual(j["agent_brain"]["model"],
+                         "qwen4-35b-a3b-fake")
+        self.assertEqual(j["agent_brain"]["family"], "qwen4")
 
     # -- files ---------------------------------------------------------
     def test_files_list_root(self):
