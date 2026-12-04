@@ -15,6 +15,12 @@
 ;   rmsnorm_avx2     : (float *out, const float *x, const float *w, uint64 n, float eps)
 ;   softmax_avx2     : (float *x, uint64 n)
 ;   silu_mul_avx2    : (float *gate_inout, const float *up, uint64 n)
+%ifdef QWEN35
+;   sigmoid_mul_avx2 : (float *dst_inout, const float *gate, uint64 n)   dst *= sigmoid(gate)
+;   scale_f32_avx2   : (float *x_inout, uint64 n, float alpha)
+;   conv4_step_avx2  : (float *x_inout, float *state, const float *w, uint64 n)  causal depthwise conv k=4, 3-row history
+;   deltanet_head_avx2: (S[128][128], q, k, v, o_out, delta_scratch, dec, beta) one Gated-DeltaNet head step
+%endif
 ;   vec_add_avx2     : (float *dst_inout, const float *src, uint64 n)
 ;   argmax_f32       : (const float *x, uint64 n) -> uint64
 ;   sample_top_p     : (float *logits, float *probs, uint64 vocab, float temp, float topp, uint64 *rng_state) -> uint64
@@ -25,9 +31,34 @@ default rel
 
 %include "isa.inc"
 
+%ifndef SSE2
+%define SSE2 0
+%endif
+%if SSE2
+%include "sse2_compat.inc"
+
+; HSUM4 v, t : v.lane0 = (v0+v1)+(v2+v3)  (same adds, same order as 2x haddps)
+%macro HSUM4 2
+    movaps  %2, %1
+    shufps  %2, %2, 0xDD
+    shufps  %1, %1, 0x88
+    addps   %1, %2
+    movaps  %2, %1
+    shufps  %2, %2, 0x55
+    addss   %1, %2
+%endmacro
+; BC4 xmm, const : broadcast a float32 constant to 4 lanes
+%macro BC4 2
+    movss   %1, %2
+    shufps  %1, %1, 0
+%endmacro
+%endif
+
 section .text
 
+%if !SSE2
 global fast_expf_avx2
+%endif
 global fast_expf_scalar
 global fast_sincos_f64
 global fast_sincosf
@@ -40,6 +71,12 @@ global rmsnorm_avx2
 global softmax_avx2
 global silu_mul_avx2
 global vec_add_avx2
+%ifdef QWEN35
+global sigmoid_mul_avx2
+global scale_f32_avx2
+global conv4_step_avx2
+global deltanet_head_avx2
+%endif
 global argmax_f32
 global sample_top_p
 
@@ -49,6 +86,65 @@ global sample_top_p
 ; Safe for all finite x: x < -87.33654 -> 0.0f, x > 88.37626 clamped.
 ; Cody-Waite range reduction + degree-6 Taylor polynomial (~2e-7 rel error).
 ; ----------------------------------------------------------------------------
+%if SSE2
+; SSE2: 4-wide exp on xmm0 -> xmm0 (lane-wise, so an 8-float group = two calls).
+; Clobbers xmm0..xmm5 ONLY. Same constants / op order as fast_expf_avx2 with
+; FMA replaced by mul+add (two roundings).
+fast_expf_x4:
+    BC4     xmm4, [rel f_exp_lo]
+    movaps  xmm5, xmm4
+    cmpleps xmm5, xmm0                  ; mask = (exp_lo <= x)   (GE_OS)
+    maxps   xmm0, xmm4
+    BC4     xmm4, [rel f_exp_hi]
+    minps   xmm0, xmm4
+
+    BC4     xmm4, [rel f_log2e]
+    movaps  xmm1, xmm0
+    mulps   xmm1, xmm4                  ; x * log2e
+    cvtps2dq xmm2, xmm1                 ; k_i = round_nearest_even
+    cvtdq2ps xmm1, xmm2                 ; k_f
+
+    BC4     xmm4, [rel f_ln2_hi]
+    mulps   xmm4, xmm1
+    subps   xmm0, xmm4
+    BC4     xmm4, [rel f_ln2_lo]
+    mulps   xmm4, xmm1
+    subps   xmm0, xmm4                  ; r
+
+    BC4     xmm3, [rel f_exp_c6]
+    BC4     xmm4, [rel f_exp_c5]
+    mulps   xmm3, xmm0
+    addps   xmm3, xmm4
+    BC4     xmm4, [rel f_exp_c4]
+    mulps   xmm3, xmm0
+    addps   xmm3, xmm4
+    BC4     xmm4, [rel f_exp_c3]
+    mulps   xmm3, xmm0
+    addps   xmm3, xmm4
+    BC4     xmm4, [rel f_exp_c2]
+    mulps   xmm3, xmm0
+    addps   xmm3, xmm4
+    BC4     xmm4, [rel f_one]
+    mulps   xmm3, xmm0
+    addps   xmm3, xmm4
+    mulps   xmm3, xmm0
+    addps   xmm3, xmm4
+
+    movd    xmm4, [rel i_127]
+    pshufd  xmm4, xmm4, 0
+    paddd   xmm2, xmm4
+    pslld   xmm2, 23                    ; 2^k
+    movaps  xmm0, xmm3
+    mulps   xmm0, xmm2
+    andps   xmm0, xmm5                  ; flush underflowed lanes to 0.0
+    ret
+
+fast_expf_scalar:
+    shufps  xmm0, xmm0, 0
+    call    fast_expf_x4
+    ret
+
+%else
 fast_expf_avx2:
     vbroadcastss ymm4, [rel f_exp_lo]
     vcmpps  ymm5, ymm0, ymm4, 13        ; _CMP_GE_OS: mask = (x >= exp_lo)
@@ -108,6 +204,7 @@ fast_expf_scalar:
     call    fast_expf_avx2
     ret
 
+%endif
 ; ----------------------------------------------------------------------------
 ; (xmm0=sin, xmm1=cos) = fast_sincos_f64(xmm0=angle_f64)
 ; Cody-Waite FP64 reduction by pi/2 + degree-11/10 Taylor polynomial.
@@ -117,8 +214,13 @@ fast_expf_scalar:
 ; ----------------------------------------------------------------------------
 fast_sincos_f64:
     vmulsd  xmm1, xmm0, [rel d_inv_pio2]
+%if SSE2
+    cvtsd2si rax, xmm1                  ; q = round-to-nearest-even(x * 2/pi) (MXCSR RNE)
+    cvtsi2sd xmm1, rax                  ; q_d (exact)
+%else
     vroundsd xmm1, xmm1, xmm1, 0        ; q_d = round(x * 2/pi)
     vcvtsd2si rax, xmm1                 ; q = (int64)q_d
+%endif
 
     ; r = (x - q_d * pio2_hi) - q_d * pio2_lo
     ; (AVX1: pio2_hi has 31 significant bits, so q * pio2_hi stays exact
@@ -239,8 +341,13 @@ log_f64:
 ; ----------------------------------------------------------------------------
 exp_f64:
     vmulsd  xmm1, xmm0, [rel d_log2e]
+%if SSE2
+    cvtsd2si rax, xmm1                  ; k = round-to-nearest-even
+    cvtsi2sd xmm1, rax                  ; k_d (exact)
+%else
     vroundsd xmm1, xmm1, xmm1, 0        ; k_d
     vcvtsd2si rax, xmm1                 ; k
+%endif
 
     vmovsd  xmm2, [rel d_ln2_hi]
     VFNMADD231SD xmm0, xmm1, xmm2, xmm3
@@ -356,6 +463,46 @@ compute_rope_cs:
 ;   out1 = x1 * cos - x2 * sin
 ;   out2 = x2 * cos + x1 * sin
 ; ----------------------------------------------------------------------------
+%if SSE2
+rope_apply_avx2:
+    mov     r9, r8
+    shr     r9, 1                       ; half_dim (elements)
+    shl     r9, 2                       ; half_bytes = half_dim * 4
+    lea     r10, [r9 + r9]              ; head_bytes = head_dim * 4
+.head_lp:
+    test    rcx, rcx
+    jz      .done
+    lea     r11, [rdi + r9]             ; x2_ptr = x1_ptr + half_bytes
+    xor     eax, eax
+.dim_lp:
+    cmp     rax, r9
+    jae     .next_head
+    movups  xmm0, [rdi + rax]           ; x1
+    movups  xmm1, [r11 + rax]           ; x2
+    movups  xmm2, [rsi + rax]           ; cos
+    movups  xmm3, [rdx + rax]           ; sin
+    movaps  xmm4, xmm0
+    mulps   xmm4, xmm2                  ; x1 * cos
+    movaps  xmm6, xmm1
+    mulps   xmm6, xmm3                  ; x2 * sin
+    subps   xmm4, xmm6
+    movaps  xmm5, xmm1
+    mulps   xmm5, xmm2                  ; x2 * cos
+    movaps  xmm6, xmm0
+    mulps   xmm6, xmm3                  ; x1 * sin
+    addps   xmm5, xmm6
+    movups  [rdi + rax], xmm4
+    movups  [r11 + rax], xmm5
+    add     rax, 16
+    jmp     .dim_lp
+.next_head:
+    add     rdi, r10
+    dec     rcx
+    jmp     .head_lp
+.done:
+    ret
+
+%else
 rope_apply_avx2:
     mov     r9, r8
     shr     r9, 1                       ; half_dim (elements)
@@ -388,11 +535,77 @@ rope_apply_avx2:
 .done:
     ret
 
+%endif
 ; ----------------------------------------------------------------------------
 ; void rmsnorm_avx2(float *out, const float *x, const float *w, uint64 n, float eps)
 ; rdi = out, rsi = x, rdx = w, rcx = n (multiple of 32), xmm0 = eps
 ; Supports in-place (out == x).
 ; ----------------------------------------------------------------------------
+%if SSE2
+rmsnorm_avx2:
+    xorps   xmm1, xmm1
+    xorps   xmm2, xmm2
+    xorps   xmm3, xmm3
+    xorps   xmm4, xmm4
+    xorps   xmm5, xmm5
+    xorps   xmm6, xmm6
+    xorps   xmm7, xmm7
+    xorps   xmm8, xmm8
+    shl     rcx, 2                      ; n_bytes = n * 4
+    xor     eax, eax
+.ss_lp:
+    cmp     rax, rcx
+    jae     .ss_red
+%assign __o 0
+%assign __r 1
+%rep 8
+    movups  xmm9, [rsi + rax + __o]
+    mulps   xmm9, xmm9
+    addps   xmm %+ __r, xmm9
+%assign __o __o + 16
+%assign __r __r + 1
+%endrep
+    add     rax, 128
+    jmp     .ss_lp
+.ss_red:
+    addps   xmm1, xmm3                  ; ymm1 += ymm2
+    addps   xmm2, xmm4
+    addps   xmm5, xmm7                  ; ymm3 += ymm4
+    addps   xmm6, xmm8
+    addps   xmm1, xmm5                  ; ymm1 += ymm3
+    addps   xmm2, xmm6
+    addps   xmm1, xmm2                  ; lo + hi
+    HSUM4   xmm1, xmm2
+
+    mov     r8, rcx
+    shr     r8, 2                       ; n
+    cvtsi2ss xmm2, r8
+    divss   xmm1, xmm2                  ; mean(x^2)
+    addss   xmm1, xmm0                  ; + eps
+    sqrtss  xmm1, xmm1                  ; rms
+    movss   xmm2, [rel f_one]
+    divss   xmm2, xmm1                  ; inv_rms = 1.0 / rms
+    shufps  xmm2, xmm2, 0
+
+    xor     eax, eax
+.scale_lp:
+    cmp     rax, rcx
+    jae     .done
+%assign __o 0
+%rep 4
+    movups  xmm3, [rsi + rax + __o]
+    mulps   xmm3, xmm2
+    movups  xmm4, [rdx + rax + __o]
+    mulps   xmm3, xmm4
+    movups  [rdi + rax + __o], xmm3
+%assign __o __o + 16
+%endrep
+    add     rax, 64
+    jmp     .scale_lp
+.done:
+    ret
+
+%else
 rmsnorm_avx2:
     vxorps  ymm1, ymm1, ymm1
     vxorps  ymm2, ymm2, ymm2
@@ -450,10 +663,96 @@ rmsnorm_avx2:
 .done:
     ret
 
+%endif
 ; ----------------------------------------------------------------------------
 ; void softmax_avx2(float *x, uint64 n)
 ; rdi = x, rsi = n (arbitrary n >= 1)
 ; ----------------------------------------------------------------------------
+%if SSE2
+softmax_avx2:
+    push    rbx
+    push    r12
+    mov     r12, rdi                    ; x
+    mov     rbx, rsi                    ; n
+
+    movss   xmm6, [r12]
+    mov     rcx, 1
+.max_lp:
+    cmp     rcx, rbx
+    jae     .max_done
+    maxss   xmm6, [r12 + rcx*4]
+    inc     rcx
+    jmp     .max_lp
+.max_done:
+    shufps  xmm6, xmm6, 0               ; xmm6 = max_val (preserved by fast_expf_x4)
+    xorps   xmm7, xmm7                  ; xmm7 = sum accumulator, lanes 0..3
+    xorps   xmm8, xmm8                  ; xmm8 = sum accumulator, lanes 4..7
+    xor     ecx, ecx
+
+.exp8_lp:
+    lea     rax, [rcx + 8]
+    cmp     rax, rbx
+    ja      .exp1_lp
+    movups  xmm0, [r12 + rcx*4]
+    subps   xmm0, xmm6
+    call    fast_expf_x4
+    movups  [r12 + rcx*4], xmm0
+    addps   xmm7, xmm0
+    movups  xmm0, [r12 + rcx*4 + 16]
+    subps   xmm0, xmm6
+    call    fast_expf_x4
+    movups  [r12 + rcx*4 + 16], xmm0
+    addps   xmm8, xmm0
+    add     rcx, 8
+    jmp     .exp8_lp
+
+.exp1_lp:
+    addps   xmm7, xmm8                  ; lo + hi
+    HSUM4   xmm7, xmm8
+
+.tail_lp:
+    cmp     rcx, rbx
+    jae     .norm
+    movss   xmm0, [r12 + rcx*4]
+    subss   xmm0, xmm6
+    call    fast_expf_scalar
+    movss   [r12 + rcx*4], xmm0
+    addss   xmm7, xmm0
+    inc     rcx
+    jmp     .tail_lp
+
+.norm:
+    movss   xmm0, [rel f_one]
+    divss   xmm0, xmm7                  ; inv_sum
+    movaps  xmm7, xmm0
+    shufps  xmm7, xmm7, 0
+    xor     ecx, ecx
+.norm8_lp:
+    lea     rax, [rcx + 8]
+    cmp     rax, rbx
+    ja      .norm1_lp
+    movups  xmm0, [r12 + rcx*4]
+    mulps   xmm0, xmm7
+    movups  [r12 + rcx*4], xmm0
+    movups  xmm0, [r12 + rcx*4 + 16]
+    mulps   xmm0, xmm7
+    movups  [r12 + rcx*4 + 16], xmm0
+    add     rcx, 8
+    jmp     .norm8_lp
+.norm1_lp:
+    cmp     rcx, rbx
+    jae     .done
+    movss   xmm0, [r12 + rcx*4]
+    mulss   xmm0, xmm7
+    movss   [r12 + rcx*4], xmm0
+    inc     rcx
+    jmp     .norm1_lp
+.done:
+    pop     r12
+    pop     rbx
+    ret
+
+%else
 softmax_avx2:
     push    rbx
     push    r12
@@ -534,6 +833,7 @@ softmax_avx2:
     pop     rbx
     ret
 
+%endif
 ; ----------------------------------------------------------------------------
 ; void silu_mul_avx2(float *gate_inout, const float *up, uint64 n)
 ; rdi = gate, rsi = up, rdx = n (multiple of 8)
@@ -542,6 +842,52 @@ softmax_avx2:
 ;   num = (x < 0) ? e : 1.0  (via vblendvps on sign bit of x)
 ;   out = (x * num / (1.0 + e)) * up
 ; ----------------------------------------------------------------------------
+%if SSE2
+silu_mul_avx2:
+    push    rbx
+    push    r12
+    push    r13
+    mov     r12, rdi                    ; gate
+    mov     r13, rsi                    ; up
+    shl     rdx, 2                      ; n_bytes
+    mov     rbx, rdx
+
+    movd    xmm8, [rel i_abs_mask]
+    pshufd  xmm8, xmm8, 0               ; 0x7FFFFFFF  (preserved by fast_expf_x4)
+    movd    xmm9, [rel i_sign_mask]
+    pshufd  xmm9, xmm9, 0               ; 0x80000000
+    BC4     xmm10, [rel f_one]          ; 1.0f
+
+    xor     ecx, ecx
+.lp:
+    cmp     rcx, rbx
+    jae     .done
+    movups  xmm6, [r12 + rcx]           ; x = gate
+    movups  xmm7, [r13 + rcx]           ; up
+    movaps  xmm0, xmm6
+    andps   xmm0, xmm8                  ; |x|
+    xorps   xmm0, xmm9                  ; -|x| <= 0
+    call    fast_expf_x4                ; xmm0 = e = exp(-|x|) in [0, 1]
+    movdqa  xmm1, xmm6
+    psrad   xmm1, 31                    ; mask = (x < 0)
+    movaps  xmm2, xmm0
+    andps   xmm2, xmm1                  ; e where x < 0
+    andnps  xmm1, xmm10                 ; 1.0 where x >= 0
+    orps    xmm1, xmm2                  ; num = (x < 0) ? e : 1.0f
+    addps   xmm0, xmm10                 ; 1.0f + e
+    mulps   xmm1, xmm6                  ; x * num
+    divps   xmm1, xmm0                  ; silu(x)
+    mulps   xmm1, xmm7                  ; silu(x) * up
+    movups  [r12 + rcx], xmm1
+    add     rcx, 16
+    jmp     .lp
+.done:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+%else
 silu_mul_avx2:
     push    rbx
     push    r12
@@ -583,10 +929,212 @@ silu_mul_avx2:
     pop     rbx
     ret
 
+%endif
+%ifdef QWEN35
+; ----------------------------------------------------------------------------
+; void sigmoid_mul_avx2(float *dst_inout, const float *gate, uint64 n)
+; rdi = dst, rsi = gate, rdx = n (multiple of 8): dst[i] = dst[i] * sigmoid(gate[i])
+; Same branchless form as silu_mul: e = exp(-|g|); num = (g < 0) ? e : 1; out = dst*num/(1+e)
+; ----------------------------------------------------------------------------
+sigmoid_mul_avx2:
+    push    rbx
+    push    r12
+    push    r13
+    mov     r12, rdi
+    mov     r13, rsi
+    shl     rdx, 2
+    mov     rbx, rdx
+    vpbroadcastd ymm8, [rel i_abs_mask]
+    vpbroadcastd ymm9, [rel i_sign_mask]
+    vbroadcastss ymm10, [rel f_one]
+    xor     ecx, ecx
+.lp:
+    cmp     rcx, rbx
+    jae     .done
+    vmovups ymm6, [r13 + rcx]           ; g
+    vmovups ymm7, [r12 + rcx]           ; dst
+    vandps  ymm0, ymm6, ymm8
+    vxorps  ymm0, ymm0, ymm9            ; -|g|
+    call    fast_expf_avx2              ; e
+    vblendvps ymm1, ymm10, ymm0, ymm6   ; (g < 0) ? e : 1
+    vaddps  ymm0, ymm0, ymm10           ; 1 + e
+    vmulps  ymm1, ymm1, ymm7            ; dst * num
+    vdivps  ymm1, ymm1, ymm0
+    vmovups [r12 + rcx], ymm1
+    add     rcx, 32
+    jmp     .lp
+.done:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; void scale_f32_avx2(float *x, uint64 n, float alpha)   x[i] *= alpha
+; rdi = x, rsi = n (multiple of 8), xmm0 = alpha
+; ----------------------------------------------------------------------------
+scale_f32_avx2:
+    vbroadcastss ymm0, xmm0
+    shl     rsi, 2
+    xor     eax, eax
+.lp:
+    cmp     rax, rsi
+    jae     .done
+    vmulps  ymm1, ymm0, [rdi + rax]
+    vmovups [rdi + rax], ymm1
+    add     rax, 32
+    jmp     .lp
+.done:
+    ret
+
+; ----------------------------------------------------------------------------
+; void conv4_step_avx2(float *x, float *state, const float *w, uint64 n)
+; rdi = x [n] (pre-conv in, conv out, NO activation), rsi = state [3][n] (oldest row first),
+; rdx = w [4][n] tap-major (tap 3 hits the current x), rcx = n (multiple of 8).
+; y = ((h0*w0 + h1*w1) + h2*w2) + x*w3 (separate mul/add, as the numpy reference);
+; then state <- [h1, h2, x].
+; ----------------------------------------------------------------------------
+conv4_step_avx2:
+    mov     r8, rcx
+    shl     r8, 2                       ; row bytes
+    lea     r9, [rsi + r8]              ; state row 1
+    lea     r10, [r9 + r8]              ; state row 2
+    lea     r11, [rdx + r8]             ; w row 1
+    lea     rcx, [r11 + r8]             ; w row 2
+    push    rbx
+    lea     rbx, [rcx + r8]             ; w row 3
+    xor     eax, eax
+.lp:
+    cmp     rax, r8
+    jae     .done
+    vmovups ymm0, [rsi + rax]           ; h0
+    vmovups ymm1, [r9 + rax]            ; h1
+    vmovups ymm2, [r10 + rax]           ; h2
+    vmovups ymm3, [rdi + rax]           ; x
+    vmulps  ymm4, ymm0, [rdx + rax]
+    vmulps  ymm5, ymm1, [r11 + rax]
+    vaddps  ymm4, ymm4, ymm5
+    vmulps  ymm5, ymm2, [rcx + rax]
+    vaddps  ymm4, ymm4, ymm5
+    vmulps  ymm5, ymm3, [rbx + rax]
+    vaddps  ymm4, ymm4, ymm5
+    vmovups [rsi + rax], ymm1
+    vmovups [r9 + rax], ymm2
+    vmovups [r10 + rax], ymm3
+    vmovups [rdi + rax], ymm4
+    add     rax, 32
+    jmp     .lp
+.done:
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; void deltanet_head_avx2(float *S, const float *q, const float *k, const float *v,
+;                         float *o, float *delta, float dec(xmm0), float beta(xmm1))
+; rdi = S [128 key][128 value] f32 row-major, rsi = q (l2-normed, scaled), rdx = k (l2-normed),
+; rcx = v, r8 = o_out [128], r9 = scratch [128], xmm0 = exp(g), xmm1 = beta.
+; One Gated-DeltaNet step for one head (Dk = Dv = 128):
+;   kv    = S_old^T k ; S' = dec*S + k (x) delta ; delta = (v - dec*kv) * beta ; o = S'^T q
+; (decay is a scalar, so S_dec^T k == dec * S_old^T k: pass 1 only reads S.)
+; Two passes per 64-column half, 8 ymm accumulators. Clobbers ymm0-13, rax, r10, r11.
+; ----------------------------------------------------------------------------
+deltanet_head_avx2:
+    vbroadcastss ymm8, xmm0             ; dec
+    vbroadcastss ymm9, xmm1             ; beta
+    xor     eax, eax                    ; column-half byte offset (0, 256)
+.half:
+    vxorps  ymm0, ymm0, ymm0
+    vxorps  ymm1, ymm1, ymm1
+    vxorps  ymm2, ymm2, ymm2
+    vxorps  ymm3, ymm3, ymm3
+    vxorps  ymm4, ymm4, ymm4
+    vxorps  ymm5, ymm5, ymm5
+    vxorps  ymm6, ymm6, ymm6
+    vxorps  ymm7, ymm7, ymm7
+    lea     r11, [rdi + rax]
+    xor     r10d, r10d
+.p1:
+    vbroadcastss ymm10, [rdx + r10*4]
+%assign j 0
+%rep 8
+    vfmadd231ps ymm %+ j, ymm10, [r11 + 32*j]
+%assign j j+1
+%endrep
+    add     r11, 512
+    inc     r10d
+    cmp     r10d, 128
+    jb      .p1
+%assign j 0
+%rep 8
+    vmulps  ymm %+ j, ymm %+ j, ymm8            ; dec * kv
+    vmovups ymm13, [rcx + rax + 32*j]
+    vsubps  ymm13, ymm13, ymm %+ j              ; v - dec*kv
+    vmulps  ymm13, ymm13, ymm9                  ; * beta
+    vmovups [r9 + rax + 32*j], ymm13
+%assign j j+1
+%endrep
+    vxorps  ymm0, ymm0, ymm0
+    vxorps  ymm1, ymm1, ymm1
+    vxorps  ymm2, ymm2, ymm2
+    vxorps  ymm3, ymm3, ymm3
+    vxorps  ymm4, ymm4, ymm4
+    vxorps  ymm5, ymm5, ymm5
+    vxorps  ymm6, ymm6, ymm6
+    vxorps  ymm7, ymm7, ymm7
+    lea     r11, [rdi + rax]
+    xor     r10d, r10d
+.p2:
+    vbroadcastss ymm10, [rdx + r10*4]           ; k[i]
+    vbroadcastss ymm11, [rsi + r10*4]           ; q[i]
+%assign j 0
+%rep 8
+    vmovups ymm12, [r11 + 32*j]
+    vmulps  ymm12, ymm12, ymm8                  ; dec * S
+    vfmadd231ps ymm12, ymm10, [r9 + rax + 32*j] ; + k[i] * delta
+    vmovups [r11 + 32*j], ymm12
+    vfmadd231ps ymm %+ j, ymm11, ymm12          ; o += q[i] * S'[i]
+%assign j j+1
+%endrep
+    add     r11, 512
+    inc     r10d
+    cmp     r10d, 128
+    jb      .p2
+%assign j 0
+%rep 8
+    vmovups [r8 + rax + 32*j], ymm %+ j
+%assign j j+1
+%endrep
+    add     eax, 256
+    cmp     eax, 512
+    jb      .half
+    ret
+%endif
+
 ; ----------------------------------------------------------------------------
 ; void vec_add_avx2(float *dst, const float *src, uint64 n)
 ; rdi = dst, rsi = src, rdx = n (multiple of 32)
 ; ----------------------------------------------------------------------------
+%if SSE2
+vec_add_avx2:
+    shl     rdx, 2
+    xor     eax, eax
+.lp:
+    cmp     rax, rdx
+    jae     .done
+%assign __o 0
+%rep 8
+    movups  xmm0, [rdi + rax + __o]
+    movups  xmm1, [rsi + rax + __o]
+    addps   xmm0, xmm1
+    movups  [rdi + rax + __o], xmm0
+%assign __o __o + 16
+%endrep
+    add     rax, 128
+    jmp     .lp
+.done:
+    ret
+
+%else
 vec_add_avx2:
     shl     rdx, 2
     xor     eax, eax
@@ -610,6 +1158,7 @@ vec_add_avx2:
 .done:
     ret
 
+%endif
 ; ----------------------------------------------------------------------------
 ; uint64 argmax_f32(const float *x, uint64 n)
 ; rdi = x, rsi = n -> rax = index of maximum float (first index on tie)
@@ -619,6 +1168,53 @@ argmax_f32:
     cmp     rsi, 8
     jb      .scalar_init
 
+%if SSE2
+    sub     rsp, 64                     ; 32B vals + 32B idxs
+    movups  xmm0, [rdi]                 ; best_vals lanes 0..3
+    movups  xmm10, [rdi + 16]           ; best_vals lanes 4..7
+    movdqa  xmm1, [rel i_iota8]         ; best_idxs lanes 0..3
+    movdqa  xmm11, [rel i_iota8 + 16]   ; best_idxs lanes 4..7
+    movd    xmm3, [rel i_eight]
+    pshufd  xmm3, xmm3, 0               ; step = [8,8,8,8]
+    movdqa  xmm2, xmm1
+    paddd   xmm2, xmm3                  ; cur_idxs = [8..11]
+    movdqa  xmm12, xmm11
+    paddd   xmm12, xmm3                 ; cur_idxs = [12..15]
+    mov     rcx, 8
+    mov     rdx, rsi
+    and     rdx, -8                     ; n8 = n & ~7
+.v_lp:
+    cmp     rcx, rdx
+    jae     .v_red
+%macro ARGMAX_HALF 4                    ; %1 = vals, %2 = idxs, %3 = cur idxs, %4 = byte offset
+    movups  xmm4, [rdi + rcx*4 + %4]
+    movaps  xmm5, %1
+    cmpltps xmm5, xmm4                  ; best < x  (strict >: first index wins ties)
+    movaps  xmm6, xmm4
+    andps   xmm6, xmm5
+    movaps  xmm7, xmm5
+    andnps  xmm7, %1
+    orps    xmm7, xmm6
+    movaps  %1, xmm7
+    movdqa  xmm6, %3
+    pand    xmm6, xmm5
+    movdqa  xmm7, xmm5
+    pandn   xmm7, %2
+    por     xmm7, xmm6
+    movdqa  %2, xmm7
+    paddd   %3, xmm3
+%endmacro
+    ARGMAX_HALF xmm0, xmm1, xmm2, 0
+    ARGMAX_HALF xmm10, xmm11, xmm12, 16
+    add     rcx, 8
+    jmp     .v_lp
+
+.v_red:
+    movups  [rsp], xmm0
+    movups  [rsp + 16], xmm10
+    movdqu  [rsp + 32], xmm1
+    movdqu  [rsp + 48], xmm11
+%else
     sub     rsp, 64                     ; 32B vals + 32B idxs
     vmovups ymm0, [rdi]                 ; best_vals = x[0..7]
 %if AVX1
@@ -655,6 +1251,7 @@ argmax_f32:
     vcvttps2dq ymm1, ymm1
 %endif
     vmovdqu [rsp + 32], ymm1
+%endif
     vmovss  xmm0, [rsp]                 ; best_val
     mov     eax, [rsp + 32]             ; best_idx (zero-extended)
     mov     r8d, 1
@@ -722,6 +1319,19 @@ sample_top_p:
     ; Scale logits[i] / temp -> probs[i]
     vmovss  xmm2, [rel f_one]
     vdivss  xmm2, xmm2, xmm0            ; inv_temp
+%if SSE2
+    shufps  xmm2, xmm2, 0
+    xor     eax, eax
+.sc_lp:
+    lea     rcx, [rax + 4]
+    cmp     rcx, r14
+    ja      .sc_tail
+    movups  xmm3, [r12 + rax*4]
+    mulps   xmm3, xmm2
+    movups  [r13 + rax*4], xmm3
+    add     rax, 4
+    jmp     .sc_lp
+%else
     VBROADCASTSS_R ymm2, xmm2
     xor     eax, eax
 .sc_lp:
@@ -733,6 +1343,7 @@ sample_top_p:
     vmovups [r13 + rax*4], ymm3
     add     rax, 8
     jmp     .sc_lp
+%endif
 .sc_tail:
     cmp     rax, r14
     jae     .do_sm
