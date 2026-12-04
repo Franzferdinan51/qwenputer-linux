@@ -5,6 +5,11 @@
 set -x
 cd /work || exit 1
 
+# Build the OS first (this pack used to silently test whatever stale
+# ELF a previous run left in build/ — bit us in the 2026-12-04 sync).
+make os FAST_Q8=1 || exit 1
+ls -la build/asm-llm-os.elf
+
 echo "=== LFM3 serial REPL checks ==="
 python3 qwenputer/qp_serial_test.py --kernel build/asm-llm-os.elf \
   --model /models/lfm3-1.7b-q8_0.asmbin --mem 4G --smp 8 \
