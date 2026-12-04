@@ -95,6 +95,17 @@ path), the Qwenputer's own programs, and Settings (seat endpoint,
 model, temperature, token budget, system prompt). It resolves the seat by
 the builtin rule and never loads a model.
 
+**The desktop.** [`chipformer/rv/qwenputer-desktop.html`](experimental/riscv/chipformer/rv/qwenputer-desktop.html)
++ [`chipformer/rv/desktop_backend.py`](experimental/riscv/chipformer/rv/desktop_backend.py)
+grow that placeholder into a real browser desktop: draggable windows, a
+terminal on the guest's actual serial console, a file manager and editor
+over the mind-mirror store, agent chat, and customisable themes — served
+on the dashboard's port (:8952). The launcher lists only the programs
+installed on the Qwenputer itself (terminal, ask, hermes-agent, notebook,
+calc, plus whatever the agent has built), and every app window drives the
+real guest. Design + runbook: [`experimental/riscv/docs/desktop.md`](experimental/riscv/docs/desktop.md);
+API contract: [`experimental/riscv/docs/desktop-api.md`](experimental/riscv/docs/desktop-api.md).
+
 Not yet done:
 the final phase — porting these enhancements into the compiled in-weights circuit
 itself, so Linux runs inside the model the way C and MicroPython already do. That port

@@ -29,6 +29,13 @@ say()  { echo; echo "=== $* ==="; }
 pass() { echo "PASS: $*"; }
 fail() { echo "FAIL: $*"; FAIL=1; }
 
+say "Phase A0: Qwenputer Desktop backend unit tests (RISC-V track)"
+if (cd "$ROOT/../riscv" && python3 -m unittest chipformer.rv.test_desktop_backend >/tmp/qp-check-desktop.log 2>&1); then
+  pass "desktop backend unit tests — see /tmp/qp-check-desktop.log"
+else
+  fail "desktop backend unit tests — see /tmp/qp-check-desktop.log"
+fi
+
 say "Phase A1: 00-engine Linux bins + verify-static + CPU suites"
 if (cd 00-engine && make linux >/tmp/qp-check-engine.log 2>&1); then
   pass "00-engine make linux (6/6 bins)"
