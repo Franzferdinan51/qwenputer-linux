@@ -1,9 +1,10 @@
 # Porting Qwenputer to the Qwen4 base (Qwen4-35B-A3B)
 
-**Status:** branch `qwen4-base-port`, created from main `49a0baa`.
-Code head at last update: `a29e533` (M1, see below). This branch is
-never merged to main without Duckets' word; it is the working tree for
-the port.
+**Status:** branch `qwen4-base-port`, created from main `49a0baa`,
+pushed to Franzferdinan51/qwenputer-linux and verified by ls-remote:
+content head `2c7c975` (M1 code `a29e533` + this doc; the status-line
+update commit is its child). This branch is never merged to main
+without Duckets' word; it is the working tree for the port.
 
 **Config source for every number in this doc:** the `text_config` of
 Duckets' own Qwen4-35B-A3B build —
