@@ -361,6 +361,51 @@ class BackendTest(unittest.TestCase):
         self.assertEqual(code, 404)
 
 
+class ResolveSeatTest(unittest.TestCase):
+    """'auto' seat resolution: Qwen4 preferred, qwen3.5-4b fallback."""
+
+    def _resolve(self, ids):
+        from unittest import mock
+
+        class Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return json.dumps(
+                    {"data": [{"id": i} for i in ids]}).encode()
+
+        settings = {"backend_url": "http://seat.invalid",
+                    "model": "auto"}
+        env = {k: v for k, v in os.environ.items()
+               if k != "QWEN_FAMILY"}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(db.urllib.request, "urlopen",
+                                  lambda req, timeout=None: Resp()):
+            return db.resolve_seat(settings)
+
+    def test_prefers_qwen4(self):
+        model, err = self._resolve(
+            ["qwen3.5-4b-mlx", "qwen4-35b-a3b"])
+        self.assertIsNone(err)
+        self.assertEqual(model, "qwen4-35b-a3b")
+        self.assertEqual(db.seat_family(model), "qwen4")
+
+    def test_falls_back_to_qwen35(self):
+        model, err = self._resolve(["qwen3.5-4b-mlx"])
+        self.assertIsNone(err)
+        self.assertEqual(model, "qwen3.5-4b-mlx")
+        self.assertEqual(db.seat_family(model), "qwen3.5")
+
+    def test_no_family_loaded_errors(self):
+        model, err = self._resolve(["some-other-model"])
+        self.assertIsNone(model)
+        self.assertIn("qwen4", err)
+
+
 class StoreUnitTest(unittest.TestCase):
     def test_resolve_root_and_child(self):
         with tempfile.TemporaryDirectory() as d:

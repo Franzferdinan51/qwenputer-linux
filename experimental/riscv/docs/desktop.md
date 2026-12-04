@@ -29,8 +29,12 @@ parked, the desktop says so.
 - **Chat** — SSE proxy to the LM Studio seat with the dashboard's
   exact event shapes (`{delta}` / `{reasoning}` — also emitted as
   `{thinking}` for the desktop renderer — / `{done}` / `{error}`).
-  The seat resolves by the builtin rule (an already-loaded
-  qwen3.5-4b family model); the backend **never loads a model**.
+  The seat resolves from models already loaded: 'auto' prefers a
+  Qwen4 family member (the desktop's brain), falling back to the
+  guest circuit's qwen3.5-4b family; `/api/status` reports the
+  resolved model + family. The backend **never loads a model**.
+  (The guest circuit itself is architecture-bound to its in-weights
+  Qwen3.5-family computer and does not change.)
 - **Apps** — the launcher lists only what is installed on the
   Qwenputer (standing rule): **live terminal, ask, hermes-agent,
   notebook (nb), calc**, plus dynamic sections from the mirror —

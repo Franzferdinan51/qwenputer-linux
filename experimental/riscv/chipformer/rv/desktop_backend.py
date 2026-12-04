@@ -11,9 +11,11 @@ Design rules, inherited from the existing dashboard:
 
   * stdlib only (http.server ThreadingHTTPServer, urllib, json) -
     same stack as dashboard.py / liveterm.py, no new dependencies.
-  * never loads a model: the seat is resolved with the dashboard's
-    builtin rule (the qwen3.5-4b family member already loaded at the
-    OpenAI-compatible backend, QWEN_FAMILY overrides the substring).
+  * never loads a model: the seat is resolved from what the
+    OpenAI-compatible backend already has loaded - 'auto' prefers a
+    Qwen4 family member (the desktop's brain, per Duckets
+    2026-12-04), falling back to the guest circuit's qwen3.5-4b
+    family; QWEN_FAMILY overrides the preference chain.
   * honest offline states: when the guest / seat / terminal is down,
     endpoints answer with explicit *_up / error fields, never faked
     data (the guest is parked at time of writing, so this is the
@@ -186,12 +188,25 @@ def load_seat_settings():
     return s
 
 
+def seat_family(model):
+    """Family label for a resolved seat id (status reporting)."""
+    m = (model or "").lower()
+    if "qwen4" in m:
+        return "qwen4"
+    if "qwen3.5" in m or "qwen3_5" in m:
+        return "qwen3.5"
+    return None
+
+
 def resolve_seat(s):
-    """(model, error) - dashboard's builtin rule when importable,
-    else the same rule locally: explicit id must be loaded; 'auto'
-    picks the qwen3.5-4b family member already listed (QWEN_FAMILY
-    overrides), pristine-ish ids first; never loads anything."""
-    if DASH is not None:
+    """(model, error) - explicit settings id must already be loaded
+    (dashboard's rule, delegated when importable). 'auto' walks the
+    family preference chain - Qwen4 first (the desktop's brain),
+    then the guest circuit's qwen3.5-4b family - over the ids the
+    backend already lists; QWEN_FAMILY replaces the chain with a
+    single family. Pristine-ish ids first; never loads anything."""
+    want = (s.get("model") or "auto").strip()
+    if want != "auto" and DASH is not None:
         return DASH.resolve_model(s)
     try:
         url = s["backend_url"].rstrip("/") + "/v1/models"
@@ -202,17 +217,19 @@ def resolve_seat(s):
         return None, str(e)[:160]
     if not ids:
         return None, "backend listed no models"
-    want = (s.get("model") or "auto").strip()
     if want != "auto":
         if want in ids:
             return want, None
         return None, "model %r is not loaded" % want
-    family = (os.environ.get("QWEN_FAMILY") or "qwen3.5-4b").lower()
-    fam = [i for i in ids if family in i.lower()]
-    if fam:
-        fam.sort(key=lambda i: ("3d-coder" in i.lower(), i))
-        return fam[0], None
-    return None, "no %s model loaded" % family
+    env_fam = os.environ.get("QWEN_FAMILY")
+    chain = [env_fam.lower()] if env_fam else ["qwen4", "qwen3.5-4b"]
+    for family in chain:
+        fam = [i for i in ids if family in i.lower()]
+        if fam:
+            fam.sort(key=lambda i: ("3d-coder" in i.lower(), i))
+            return fam[0], None
+    return None, "no %s model loaded (have: %s)" % (
+        " or ".join(chain), ", ".join(ids)[:120])
 
 
 def tcp_up(port):
@@ -574,6 +591,7 @@ class DesktopApp:
             "version": (dash or {}).get("version"),
             "arch": "RV32IMA - CPU compiled into Qwen3.5-4B weights",
             "seat": {"model": seat_model, "error": seat_err,
+                     "family": seat_family(seat_model),
                      "backend": load_seat_settings().get("backend_url")},
             "guest": guest,
             "tok_s": tok_s,
