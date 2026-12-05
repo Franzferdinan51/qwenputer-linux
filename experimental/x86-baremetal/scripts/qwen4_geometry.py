@@ -17,6 +17,14 @@ Header-term conventions (shared/constants.inc, PATCHES.md P3):
     the v4 lm_head slot: HDR_FLAG_TIED_EMB stays clear and
     HDR_OFF_LM_HEAD is meaningful. The v3 writer rejects untied configs;
     a Qwen4 exporter must not reuse that path unchanged.
+  * In-weights CPU architecture (v4 extension proposed on this branch,
+    B2): a compiled Qwenputer file hosts a CPU inside the weights, and
+    the header must say which one. HDR_OFF_CPU_ARCH (offset 216, in the
+    reserved tail after HDR_ARGMAX_LIMIT @212 and before the layer
+    table @256) carries a u32 code: 0 = none (plain inference file),
+    1 = rv32ima, 2 = x86. The port target is x86 (Duckets' direction,
+    2026-12-04 — see the PORT doc's decision record); rv32ima remains
+    expressible because the existing in-weights machine uses it.
   * layer_type_mask: u64, bit l = 1 -> layer l is NOT plain full
     attention (same "not type 0" convention as HDR_LAYER_TYPE_MASK).
     For Qwen4 the set bits are the Gated DeltaNet (linear_attention)
@@ -47,6 +55,17 @@ HDR_FLAG_TIED_EMB = 1
 HDR_FLAG_QK_NORM = 2
 HDR_FLAG_FP16_SCALES = 4
 
+# In-weights CPU architecture (v4 extension, branch qwen4-base-port).
+HDR_OFF_CPU_ARCH = 216
+CPU_ARCH_NONE = 0
+CPU_ARCH_RV32IMA = 1
+CPU_ARCH_X86 = 2
+CPU_ARCH_CODES = {"none": CPU_ARCH_NONE,
+                  "rv32ima": CPU_ARCH_RV32IMA,
+                  "x86": CPU_ARCH_X86}
+CPU_ARCH_NAMES = {v: k for k, v in CPU_ARCH_CODES.items()}
+DEFAULT_CPU_ARCH = "x86"  # the port target (PORT doc, decision record)
+
 LAYER_LINEAR = "linear_attention"
 LAYER_FULL = "full_attention"
 
@@ -58,8 +77,17 @@ def text_config_of(config):
     return config
 
 
-def parse_qwen4_geometry(config):
-    """Return the geometry dict, or raise ValueError with the reason."""
+def parse_qwen4_geometry(config, cpu_arch=DEFAULT_CPU_ARCH):
+    """Return the geometry dict, or raise ValueError with the reason.
+
+    cpu_arch names the in-weights CPU a compiled file would host
+    ("x86" for this port, "rv32ima" for the existing machine's ISA,
+    "none" for a plain inference file). It is a property of the
+    compiled artifact, not of the base config, so it is a parameter.
+    """
+    if cpu_arch not in CPU_ARCH_CODES:
+        raise ValueError(f"unknown cpu_arch {cpu_arch!r}; expected one "
+                         f"of {sorted(CPU_ARCH_CODES)}")
     tc = text_config_of(config)
     mt = tc.get("model_type", "")
     if mt not in ("qwen4_moe_text", "qwen4_moe"):
@@ -139,6 +167,14 @@ def parse_qwen4_geometry(config):
             "rope_theta", tc.get("rope_theta")),      # HDR_ROPE_THETA   @44
         "flags": flags,                               # HDR_FLAGS        @60
         "tied_embeddings": tied,
+        # In-weights CPU hosted by a compiled file (v4 extension @216).
+        "cpu_arch": {
+            "code": CPU_ARCH_CODES[cpu_arch],         # HDR_OFF_CPU_ARCH
+            "name": cpu_arch,
+            "header_offset": HDR_OFF_CPU_ARCH,
+            "subset": ("x86-32 core subset, staged S1/S2/S3 "
+                       "(PORT doc, M2)") if cpu_arch == "x86" else None,
+        },
         # v4: HDR_OFF_LM_HEAD @112 is a real slot because Qwen4 is untied.
         "lm_head_slot": "HDR_OFF_LM_HEAD@112 (v4)" if not tied else None,
         # --- hybrid linear-attention block (@128..) ---
@@ -254,6 +290,7 @@ def header_bytes_preview(geom):
     struct.pack_into("<I", buf, 156, geom["lin_v_dim"])
     struct.pack_into("<I", buf, 160, geom["conv_k"])
     struct.pack_into("<I", buf, 164, geom["rot_dim"])
+    struct.pack_into("<I", buf, HDR_OFF_CPU_ARCH, geom["cpu_arch"]["code"])
     return bytes(buf)
 
 
@@ -280,6 +317,9 @@ def main(argv=None):
               "n_full_layers", "n_lin_k_heads", "n_lin_v_heads",
               "lin_k_dim", "lin_v_dim", "conv_k", "rot_dim"):
         print(f"  {k:18s} {geom[k]}")
+    print(f"  {'cpu_arch':18s} {geom['cpu_arch']['name']} "
+          f"(code {geom['cpu_arch']['code']} @ "
+          f"{geom['cpu_arch']['header_offset']})")
     d = geom["derived"]
     print(f"  deltanet state   {d['deltanet_state_elems_per_linear_layer']}"
           f" elems/layer, {d['deltanet_state_mib_bf16_all_linear_layers']}"

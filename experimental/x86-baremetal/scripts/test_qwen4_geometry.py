@@ -110,6 +110,33 @@ class TestRealQwen4Config(unittest.TestCase):
                          self.geom["layer_type_mask"])
         self.assertEqual(struct.unpack_from("<I", buf, 148)[0], 32)
 
+    def test_cpu_arch_defaults_to_x86(self):
+        # The port target (Duckets' direction, 2026-12-04): an x86 CPU
+        # compiled into Qwen4's weights — not the RV32IMA machine.
+        g = self.geom
+        self.assertEqual(g["cpu_arch"]["name"], "x86")
+        self.assertEqual(g["cpu_arch"]["code"], qg.CPU_ARCH_X86)
+        self.assertEqual(g["cpu_arch"]["header_offset"],
+                         qg.HDR_OFF_CPU_ARCH)
+        self.assertIn("x86-32", g["cpu_arch"]["subset"])
+        buf = qg.header_bytes_preview(g)
+        self.assertEqual(
+            struct.unpack_from("<I", buf, qg.HDR_OFF_CPU_ARCH)[0],
+            qg.CPU_ARCH_X86)
+
+    def test_cpu_arch_rv32ima_still_expressible(self):
+        g = qg.parse_qwen4_geometry(load(), cpu_arch="rv32ima")
+        self.assertEqual(g["cpu_arch"]["code"], qg.CPU_ARCH_RV32IMA)
+        self.assertIsNone(g["cpu_arch"]["subset"])
+        buf = qg.header_bytes_preview(g)
+        self.assertEqual(
+            struct.unpack_from("<I", buf, qg.HDR_OFF_CPU_ARCH)[0],
+            qg.CPU_ARCH_RV32IMA)
+
+    def test_cpu_arch_rejects_unknown(self):
+        with self.assertRaises(ValueError):
+            qg.parse_qwen4_geometry(load(), cpu_arch="arm64")
+
 
 class TestRejections(unittest.TestCase):
     def test_not_qwen4(self):
