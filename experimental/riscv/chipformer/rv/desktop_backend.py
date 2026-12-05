@@ -55,7 +55,17 @@ Run:  python3 desktop_backend.py [--port 8952] [--host 0.0.0.0]
 
 Env:
   QWENPUTER_STORE_ROOT   store root (default ~/qwenputer-test/mind/root)
-  QWENPUTER_TERM_BASE    liveterm base (default http://127.0.0.1:8951)
+  QWENPUTER_TERM_BASE    console target: any liveterm-style HTTP
+                         console API (GET /api/out, POST /api/in,
+                         GET /api/stats). Default
+                         http://127.0.0.1:8951 (the RISC-V guest's
+                         liveterm). The desktop's machine target is
+                         switching to the x86 Qwenputer OS console -
+                         point this at it, e.g.
+                         QWENPUTER_TERM_BASE=http://<robin>:8953 -
+                         and the terminal proxy, /api/status and the
+                         agent's sys.run tool all follow; nothing
+                         else changes.
   QWENPUTER_REPO         qwenputer-linux checkout to import dashboard
                          helpers from (default: auto-detect the franz
                          clone's experimental/riscv dir)
@@ -68,6 +78,7 @@ Env:
 import argparse
 import json
 import os
+import queue
 import re
 import socket
 import sys
@@ -522,6 +533,357 @@ class SeatChat:
             self.open_streams -= 1
 
 
+# ------------------------------------------------------ agent control
+# The desktop agent (Duckets, 2026-12-04: "the agent needs real UI
+# and system control"). The seat model emits structured action lines
+# inside its normal reply text:
+#
+#     ACTION {"tool":"ui.close","args":{"app":"terminal"}}
+#
+# The backend parses them out of the visible text, executes them
+# against the REAL desktop / console / store, feeds the results back
+# to the model, and loops (bounded) until the model answers with no
+# ACTION lines - that text is the final reply. Every executed action
+# is logged (backend log + DesktopApp.action_log) and streamed to the
+# chat client as {"action": ...} events; UI actions are also pushed
+# on the /api/ui/events SSE bus so the user's own open desktop
+# applies them live (close/open/focus the named window + a toast).
+#
+# Tools (the whole list - there is no arbitrary host shell anywhere
+# in this layer; sys.run talks to the Qwenputer console only):
+#   ui.open / ui.close / ui.focus {app}   desktop window control
+#   ui.list                               windows the frontend reports open
+#   sys.run {command}                     one line on the guest/OS console,
+#                                         output captured with a timeout
+#   files.list {path} / files.read {path} / files.write {path, content}
+#   apps.list                             the launcher apps
+
+AGENT_SYSTEM_PROMPT = """\
+You are the Qwenputer agent. A real computer - the Qwenputer, a \
+Linux machine - runs beside this chat, and this desktop is its \
+screen. You have hands: the tools below are REAL and wired to that \
+machine and this desktop. Claiming you have no tools, no shell, or \
+no way to act is WRONG whenever a tool below covers the request - \
+use the tool instead of describing what you would do.
+
+To use a tool, put a line of exactly this shape in your reply \
+(other text may surround it):
+
+ACTION {"tool":"<tool>","args":{...}}
+
+Tools:
+- ui.open / ui.close / ui.focus {"app":"<id>"}: open, close, or \
+focus a desktop window. Ids: terminal, chat, files, editor, \
+notebook, calc, ask, agent, settings, status, launcher.
+- ui.list {}: which desktop windows are open right now.
+- sys.run {"command":"<one line>"}: type one command line into \
+the Qwenputer console and read what it prints. This is the \
+machine's own console (its shell / agent shell) - use it for \
+anything on the machine itself: nb, calc, ask, hermes-agent, ls, \
+cat, and so on.
+- files.list {"path":""} / files.read {"path":"..."} / \
+files.write {"path":"...","content":"..."}: the Qwenputer's \
+persistent files (its /root, mirrored).
+- apps.list {}: the apps installed on the Qwenputer.
+
+After your ACTION lines you will receive TOOL RESULT lines with \
+what actually happened. Keep going with more ACTION lines if the \
+job needs them; when it is done, answer in plain text with NO \
+ACTION lines and say what you did, based on the results - never \
+claim a result you did not see. If the machine is parked you will \
+be told before you start; you never see this prompt in that case.\
+"""
+
+PARKED_REPLY = ("The Qwenputer is parked right now - the guest "
+                "machine is off, so chat can't be answered by the "
+                "agent and nothing can be run. Start the guest "
+                "(liveterm) and ask again; your message is saved "
+                "in this window's history.")
+
+# Desktop window ids the agent may drive: the frontend's APPS keys.
+UI_APPS = ("terminal", "chat", "files", "editor", "notebook",
+           "calc", "ask", "agent", "settings", "status", "launcher")
+_UI_ALIASES = {
+    "terminal app": "terminal", "term": "terminal",
+    "console": "terminal", "agent chat": "chat",
+    "file manager": "files", "file browser": "files",
+    "text editor": "editor", "hermes agent": "agent",
+    "hermes-agent": "agent",
+}
+
+_ACTION_RE = re.compile(r"^\s*ACTION\s+(\{.*\})\s*$")
+
+
+def normalize_ui_app(name):
+    if not isinstance(name, str):
+        return None
+    n = name.strip().lower()
+    n = _UI_ALIASES.get(n, n)
+    return n if n in UI_APPS else None
+
+
+def parse_actions(text):
+    """Split a seat reply into (visible_text, [action, ...]).
+
+    A line `ACTION {json}` whose JSON decodes to an object with a
+    string "tool" is an action; its "args" (default {}) must be an
+    object. Anything else - including malformed ACTION lines -
+    stays visible text, so a garbled line is something the model
+    (and the user) can see, never silently executed.
+    """
+    visible, actions = [], []
+    for line in (text or "").splitlines():
+        m = _ACTION_RE.match(line)
+        if m:
+            try:
+                obj = json.loads(m.group(1))
+            except Exception:
+                obj = None
+            if isinstance(obj, dict) \
+                    and isinstance(obj.get("tool"), str):
+                args = obj.get("args") or {}
+                if not isinstance(args, dict):
+                    args = {"value": args}
+                actions.append({"tool": obj["tool"], "args": args})
+                continue
+        visible.append(line)
+    return "\n".join(visible).strip("\n"), actions
+
+
+class UiEventBus:
+    """Fan-out for agent-driven UI events (SSE /api/ui/events).
+
+    Events carry a monotonically increasing id; a bounded backlog
+    lets a reconnecting frontend resume with ?since=<id> (or the
+    Last-Event-ID header) instead of missing a close/open that
+    happened while its stream was down.
+    """
+
+    def __init__(self, backlog=300):
+        self._lock = threading.Lock()
+        self._seq = 0
+        self._buf = []
+        self._backlog = backlog
+        self._subs = set()
+
+    def emit(self, action, app):
+        with self._lock:
+            self._seq += 1
+            ev = {"id": self._seq, "ts": int(time.time()),
+                  "type": "ui", "action": action, "app": app,
+                  "source": "agent"}
+            self._buf.append(ev)
+            del self._buf[:-self._backlog]
+            subs = list(self._subs)
+        for q in subs:
+            try:
+                q.put_nowait(ev)
+            except Exception:
+                pass
+        return ev
+
+    def backlog_since(self, since):
+        with self._lock:
+            return [e for e in self._buf if e["id"] > since]
+
+    def subscribe(self):
+        q = queue.Queue()
+        with self._lock:
+            self._subs.add(q)
+        return q
+
+    def unsubscribe(self, q):
+        with self._lock:
+            self._subs.discard(q)
+
+
+class AgentCore:
+    """The bounded action loop behind POST /api/agent."""
+
+    MAX_ACTIONS = 6          # executed actions per user turn
+    RUN_TIMEOUT = 25         # sys.run capture deadline (seconds)
+    READ_CAP = 4000          # chars of a file handed to the model
+
+    def __init__(self, app):
+        self.app = app
+
+    # -- plumbing -----------------------------------------------------
+    def machine_up(self):
+        try:
+            return bool(self.app.term.up())
+        except Exception:
+            return False
+
+    def _collect(self, messages):
+        """One seat completion -> (text, error, reasoning_events).
+
+        Reuses SeatChat.stream (the resolve_seat chain: Qwen4
+        first), gathering its delta events into full text so ACTION
+        lines can be parsed whole.
+        """
+        text, err, think = [], None, []
+        for ev in self.app.chat.stream(messages):
+            if "delta" in ev:
+                text.append(ev["delta"])
+            elif "reasoning" in ev or "thinking" in ev:
+                think.append(ev)
+            elif "error" in ev:
+                err = ev["error"]
+        return "".join(text), err, think
+
+    # -- the loop -------------------------------------------------------
+    def run_turn(self, messages):
+        """Generator of SSE event dicts for one user turn:
+        {"reasoning"/"thinking"} passthrough, {"status"} notes,
+        {"action": record} per executed action, {"delta"} visible
+        text, and a final {"done": True, "actions": [record, ...]}.
+        """
+        if not self.machine_up():
+            yield {"delta": PARKED_REPLY, "parked": True}
+            yield {"done": True, "actions": [], "parked": True}
+            return
+        convo = [{"role": "system", "content": AGENT_SYSTEM_PROMPT}]
+        convo += [m for m in messages
+                  if m.get("role") != "system"]
+        executed = []
+        budget_hit = False
+        while True:
+            text, err, think = self._collect(convo)
+            for ev in think:
+                yield ev
+            if err:
+                yield {"error": err}
+                yield {"done": True, "actions": executed}
+                return
+            visible, acts = parse_actions(text)
+            if visible.strip():
+                yield {"delta": visible}
+            if not acts:
+                break
+            convo.append({"role": "assistant", "content": text})
+            results = []
+            for act in acts:
+                if len(executed) >= self.MAX_ACTIONS:
+                    budget_hit = True
+                    results.append(
+                        "%s -> ERROR: action budget exhausted (%d "
+                        "per turn); not executed"
+                        % (act["tool"], self.MAX_ACTIONS))
+                    continue
+                rec = self.execute(act)
+                executed.append(rec)
+                yield {"action": rec}
+                results.append("%s -> %s" % (
+                    act["tool"],
+                    json.dumps(rec.get("result", rec.get("error")),
+                               default=str)[:1200]))
+            note = ("TOOL RESULTS (real, from the machine):\n"
+                    + "\n".join(results))
+            if budget_hit:
+                note += ("\nThe action budget for this turn is "
+                         "exhausted. Give the final answer now, "
+                         "in plain text, with NO ACTION lines.")
+            else:
+                note += ("\nContinue with more ACTION lines if "
+                         "the job needs them; otherwise give the "
+                         "final answer in plain text with NO "
+                         "ACTION lines.")
+            convo.append({"role": "user", "content": note})
+            if budget_hit:
+                # one last completion, answers only - any ACTION
+                # lines in it are shown, never executed
+                text, err, think = self._collect(convo)
+                for ev in think:
+                    yield ev
+                if err:
+                    yield {"error": err}
+                else:
+                    visible, _ = parse_actions(text)
+                    if visible.strip():
+                        yield {"delta": visible}
+                break
+        yield {"done": True, "actions": executed}
+
+    # -- tools ------------------------------------------------------------
+    def execute(self, act):
+        """Run one action, log it, return its record:
+        {"tool", "args", "ok", "result"|"error", "ts"}."""
+        tool = act.get("tool", "")
+        args = act.get("args") or {}
+        rec = {"tool": tool, "args": args, "ts": int(time.time())}
+        try:
+            rec["result"] = self._run_tool(tool, args)
+            rec["ok"] = not (isinstance(rec["result"], dict)
+                             and rec["result"].get("ok") is False)
+            if not rec["ok"]:
+                rec["error"] = rec["result"].get(
+                    "error", "tool failed")
+        except StoreError as e:
+            rec["ok"] = False
+            rec["error"] = str(e)
+        except Exception as e:
+            rec["ok"] = False
+            rec["error"] = str(e)[:200]
+        self.app.log_action(rec)
+        return rec
+
+    def _run_tool(self, tool, args):
+        app = self.app
+        if tool in ("ui.open", "ui.close", "ui.focus"):
+            action = tool.split(".", 1)[1]
+            app_id = normalize_ui_app(args.get("app"))
+            if app_id is None:
+                return {"ok": False,
+                        "error": "unknown app %r; valid apps: %s"
+                                 % (args.get("app"),
+                                    ", ".join(UI_APPS))}
+            ev = app.ui_bus.emit(action, app_id)
+            app.note_ui_action(action, app_id)
+            return {"ok": True, "app": app_id, "action": action,
+                    "event_id": ev["id"]}
+        if tool == "ui.list":
+            return {"ok": True, "reported": app.ui_reported,
+                    "windows": app.ui_windows()}
+        if tool == "sys.run":
+            cmd = args.get("command")
+            if not isinstance(cmd, str) or not cmd.strip():
+                return {"ok": False,
+                        "error": "command must be a non-empty string"}
+            if "\n" in cmd or "\r" in cmd:
+                return {"ok": False,
+                        "error": "one line only - the console takes "
+                                 "a single command line at a time"}
+            if len(cmd) > 900:
+                return {"ok": False,
+                        "error": "command too long (the guest tty "
+                                 "truncates near 1021 chars)"}
+            return app.run_console(cmd.strip(),
+                                   timeout=self.RUN_TIMEOUT)
+        if tool == "files.list":
+            return app.store.list(args.get("path", ""))
+        if tool == "files.read":
+            r = app.store.read(args.get("path", ""))
+            if len(r["content"]) > self.READ_CAP:
+                r = dict(r, content=r["content"][:self.READ_CAP],
+                         truncated=True)
+            return r
+        if tool == "files.write":
+            return app.store.write(args.get("path", ""),
+                                   args.get("content"))
+        if tool == "apps.list":
+            a = app.apps()
+            pick = lambda lst: [{"id": x["id"], "name": x["name"]}
+                                for x in lst]
+            return {"ok": True, "apps": pick(a["apps"]),
+                    "built": pick(a["built"]),
+                    "skills": pick(a["skills"])}
+        return {"ok": False,
+                "error": "unknown tool %r; available: ui.open, "
+                         "ui.close, ui.focus, ui.list, sys.run, "
+                         "files.list, files.read, files.write, "
+                         "apps.list" % (tool,)}
+
+
 # ------------------------------------------------------------------ app
 class DesktopApp:
     """Everything the HTTP handler needs, injectable for tests."""
@@ -538,6 +900,125 @@ class DesktopApp:
         # status fragments (tests / integration can inject the real
         # dashboard get_status/get_activity/get_sys).
         self.status_extra = status_extra
+        # agent control layer (see AgentCore): UI event bus, the
+        # frontend-reported window state, and the action log.
+        self.ui_bus = UiEventBus()
+        self._ui_lock = threading.Lock()
+        self._ui_windows = []        # [{app, open, focused}]
+        self.ui_reported = False
+        self.action_log = []         # last 200 executed agent actions
+        self.agent = AgentCore(self)
+
+    # -- agent control -------------------------------------------------
+    def log_action(self, rec):
+        """Every executed agent action lands in the backend log and
+        in action_log (also surfaced per-turn in /api/agent)."""
+        entry = {"ts": rec.get("ts", int(time.time())),
+                 "tool": rec.get("tool"), "args": rec.get("args"),
+                 "ok": rec.get("ok")}
+        if "error" in rec:
+            entry["error"] = rec["error"]
+        print("[desktop-agent] %s %s -> %s"
+              % (rec.get("tool"),
+                 json.dumps(rec.get("args"), default=str)[:200],
+                 "ok" if rec.get("ok") else
+                 "ERROR %s" % rec.get("error")), flush=True)
+        self.action_log.append(entry)
+        del self.action_log[:-200]
+
+    def set_ui_state(self, windows):
+        """Ground truth from the frontend (POST /api/ui/state):
+        the windows it actually has open."""
+        clean = []
+        for w in windows or []:
+            if isinstance(w, dict) and w.get("app") in UI_APPS:
+                clean.append({"app": w["app"],
+                              "open": bool(w.get("open", True)),
+                              "focused": bool(w.get("focused"))})
+        with self._ui_lock:
+            self._ui_windows = clean
+            self.ui_reported = True
+        return clean
+
+    def ui_windows(self):
+        with self._ui_lock:
+            return list(self._ui_windows)
+
+    def note_ui_action(self, action, app_id):
+        """Optimistic state update when the agent drives the UI, so
+        a ui.list later in the same turn sees the effect before the
+        frontend's next state report lands."""
+        with self._ui_lock:
+            wins = [dict(w) for w in self._ui_windows]
+            cur = next((w for w in wins if w["app"] == app_id), None)
+            if action == "close":
+                if cur:
+                    cur["open"] = False
+                    cur["focused"] = False
+            elif action in ("open", "focus"):
+                if cur is None:
+                    cur = {"app": app_id, "open": True,
+                           "focused": False}
+                    wins.append(cur)
+                cur["open"] = True
+                if action == "focus":
+                    for w in wins:
+                        w["focused"] = w is cur
+            self._ui_windows = wins
+
+    def run_console(self, command, timeout=25, quiet=1.2):
+        """sys.run: type one line into the Qwenputer console and
+        capture what it prints. The console is shared and slow, so
+        capture ends at a fresh prompt, after `quiet` seconds of
+        silence with output in hand, or at the deadline - the
+        result says which (timed_out). The echoed command line and
+        the trailing prompt are stripped."""
+        if not self.term.up():
+            return {"ok": False,
+                    "error": "console offline - the Qwenputer "
+                             "machine is parked or liveterm is down"}
+        try:
+            cursor = self.term.out_since(0).get("until", 0)
+            self.term.send_input(command + "\n")
+        except Exception as e:
+            return {"ok": False,
+                    "error": "console send failed: %s" % str(e)[:120]}
+        buf, deadline = "", time.time() + timeout
+        last_new = time.time()
+        prompts = ("agent>", "~ #", "# ")
+        timed_out = True
+        while time.time() < deadline:
+            try:
+                snap = self.term.out_since(cursor)
+            except Exception as e:
+                return {"ok": False, "command": command,
+                        "error": "console read failed: %s"
+                                 % str(e)[:120]}
+            cursor = snap.get("until", cursor)
+            data = snap.get("data") or ""
+            if data:
+                buf += data
+                last_new = time.time()
+                if buf.rstrip().endswith(prompts):
+                    timed_out = False
+                    break
+            elif buf and time.time() - last_new >= quiet:
+                timed_out = False
+                break
+            time.sleep(0.15)
+        lines = buf.replace("\r\n", "\n").replace("\r", "\n") \
+                   .split("\n")
+        if lines and lines[0].strip() == command:
+            lines = lines[1:]
+        while lines and not lines[-1].strip():
+            lines.pop()
+        if lines and lines[-1].strip() in ("agent>", "~ #", "#"):
+            lines.pop()
+        out = "\n".join(lines).strip("\n")
+        if len(out) > 8000:
+            out = out[:8000] + "\n... [truncated]"
+        return {"ok": True, "command": command, "output": out,
+                "timed_out": timed_out}
 
     # -- status ------------------------------------------------------
     def status(self):
@@ -613,6 +1094,10 @@ class DesktopApp:
             "tok_s": tok_s,
             "chat_open": getattr(self.chat, "open_streams", 0),
             "store_root": str(self.store.root),
+            "term_base": getattr(self.term, "base", None),
+            "ui": {"reported": self.ui_reported,
+                   "windows": self.ui_windows()},
+            "agent_actions": self.action_log[-10:],
             "extra": extra,
         }
 
@@ -754,6 +1239,11 @@ def make_handler(app):
                         self._json(st)
                 elif path == "/api/term/stream":
                     self._term_stream(q)
+                elif path == "/api/ui/state":
+                    self._json({"windows": app.ui_windows(),
+                                "reported": app.ui_reported})
+                elif path == "/api/ui/events":
+                    self._ui_events(q)
                 else:
                     self._err("not found", 404)
             except StoreError as e:
@@ -808,15 +1298,69 @@ def make_handler(app):
             finally:
                 self.close_connection = True
 
+        def _ui_events(self, q):
+            """SSE stream of agent-driven UI events. Each event is
+            sent with an `id:` line; reconnect with ?since=<id> (or
+            the standard Last-Event-ID header, which EventSource
+            sends automatically) to replay anything missed from the
+            bus backlog. {"heartbeat": true} every ~15 s."""
+            try:
+                since = int(q.get("since", ["0"])[0] or 0)
+            except ValueError:
+                since = 0
+            hdr = self.headers.get("Last-Event-ID")
+            if hdr and str(hdr).isdigit():
+                since = max(since, int(hdr))
+            try:
+                max_s = min(3600, max(5, int(q.get("max_s",
+                                                   ["300"])[0])))
+            except ValueError:
+                max_s = 300
+            self._sse_open()
+            sub = app.ui_bus.subscribe()
+            started = last_beat = time.time()
+
+            def send_ev(ev):
+                self.wfile.write(("id: %d\ndata: %s\n\n"
+                                  % (ev["id"], json.dumps(ev)))
+                                 .encode())
+                self.wfile.flush()
+
+            try:
+                for ev in app.ui_bus.backlog_since(since):
+                    send_ev(ev)
+                while time.time() - started < max_s:
+                    try:
+                        ev = sub.get(timeout=1)
+                        send_ev(ev)
+                        last_beat = time.time()
+                    except queue.Empty:
+                        if time.time() - last_beat >= 15:
+                            self._sse({"heartbeat": True})
+                            last_beat = time.time()
+                self._sse({"done": True})
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                app.ui_bus.unsubscribe(sub)
+                self.close_connection = True
+
         # -- POST ------------------------------------------------------
         def do_POST(self):
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             body = self._body()
-            if body is None and path != "/api/chat":
+            if body is None and path not in ("/api/chat", "/api/agent"):
                 return self._err("invalid JSON body", 400)
             try:
-                if path == "/api/file":
+                if path == "/api/ui/state":
+                    wins = (body or {}).get("windows")
+                    if not isinstance(wins, list):
+                        return self._err("windows must be a list",
+                                         400)
+                    self._json({"ok": True,
+                                "windows": app.set_ui_state(wins)})
+                elif path == "/api/file":
                     self._json(app.store.write(body.get("path", ""),
                                                body.get("content")))
                 elif path == "/api/theme":
@@ -834,6 +1378,8 @@ def make_handler(app):
                     self._json({"ok": True})
                 elif path == "/api/chat":
                     self._chat(body or {})
+                elif path == "/api/agent":
+                    self._agent(body or {})
                 else:
                     self._err("not found", 404)
             except StoreError as e:
@@ -852,8 +1398,8 @@ def make_handler(app):
             except StoreError as e:
                 self._err(str(e), e.code)
 
-        # -- chat --------------------------------------------------------
-        def _chat(self, body):
+        # -- chat / agent --------------------------------------------------
+        def _messages_from(self, body):
             msgs = body.get("messages")
             if (not isinstance(msgs, list) or not msgs) \
                     and isinstance(body.get("message"), str) \
@@ -861,11 +1407,36 @@ def make_handler(app):
                 # single-message form (the desktop chat's shorthand)
                 msgs = [{"role": "user", "content": body["message"]}]
             if not isinstance(msgs, list) or not msgs:
+                return None
+            return msgs
+
+        def _chat(self, body):
+            msgs = self._messages_from(body)
+            if msgs is None:
                 return self._err("messages must be a non-empty list",
                                  400)
             self._sse_open()
             try:
                 for obj in app.chat.stream(msgs):
+                    self._sse(obj)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                self.close_connection = True
+
+        def _agent(self, body):
+            """POST /api/agent - the agent control loop as SSE:
+            {"action": record} per executed action, {"delta"} text,
+            {"done": true, "actions": [...]} at the end. When the
+            machine is parked the single delta IS the honest parked
+            reply (with "parked": true on it and on done)."""
+            msgs = self._messages_from(body)
+            if msgs is None:
+                return self._err("messages must be a non-empty list",
+                                 400)
+            self._sse_open()
+            try:
+                for obj in app.agent.run_turn(msgs):
                     self._sse(obj)
             except (BrokenPipeError, ConnectionResetError):
                 pass

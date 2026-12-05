@@ -476,14 +476,16 @@ function focusWin(rec){
   windows.forEach(r=>r.el.classList.remove("focused"));
   rec.el.classList.add("focused"); rec.el.style.zIndex=++zTop;
   $$(".winbtn").forEach(b=>b.classList.toggle("active", b.dataset.win===rec.id && !rec.minimized));
+  reportUiState();
 }
-function restoreWin(rec){ if(rec.minimized){ rec.minimized=false; rec.el.classList.remove("hidden"); const b=$('.winbtn[data-win="'+rec.id+'"]'); if(b) b.classList.remove("min"); } }
-function minimizeWin(rec){ rec.minimized=true; rec.el.classList.add("hidden"); const b=$('.winbtn[data-win="'+rec.id+'"]'); if(b){ b.classList.add("min"); b.classList.remove("active"); } }
+function restoreWin(rec){ if(rec.minimized){ rec.minimized=false; rec.el.classList.remove("hidden"); const b=$('.winbtn[data-win="'+rec.id+'"]'); if(b) b.classList.remove("min"); reportUiState(); } }
+function minimizeWin(rec){ rec.minimized=true; rec.el.classList.add("hidden"); const b=$('.winbtn[data-win="'+rec.id+'"]'); if(b){ b.classList.add("min"); b.classList.remove("active"); } reportUiState(); }
 function closeWin(rec){
   if(rec.cleanup) { try{ rec.cleanup(); }catch(e){} }
   rec.el.remove(); windows.delete(rec.id);
   const b=$('.winbtn[data-win="'+rec.id+'"]'); if(b) b.remove();
   refreshDockApps();
+  reportUiState();
 }
 function toggleMax(rec){
   if(rec.maximized){ rec.maximized=false; rec.el.classList.remove("max"); if(rec.prev){ rec.el.style.left=rec.prev.l; rec.el.style.top=rec.prev.t; rec.el.style.width=rec.prev.w; rec.el.style.height=rec.prev.h; } }
@@ -771,7 +773,7 @@ function buildChat(rec){
     const ansEl=document.createElement("span"); bubble.appendChild(ansEl);
     let thinkEl=null, got=false, answer="";
     try{
-      const resp=await fetch("/api/chat", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ messages:history }) });
+      const resp=await fetch("/api/agent", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ messages:history }) });
       if(!resp.ok) throw new Error("HTTP "+resp.status);
       const ct=(resp.headers.get("content-type")||"");
       if(ct.includes("application/json")){
@@ -789,7 +791,8 @@ function buildChat(rec){
             const line=chunk.split("\n").find(l=>l.startsWith("data:"));
             if(!line) continue;
             let ev=null; try{ ev=JSON.parse(line.slice(5).trim()); }catch(e){ continue; }
-            if(ev.delta){ ansEl.textContent+=ev.delta; answer+=ev.delta; got=true; }
+            if(ev.action){ const a=ev.action; addMsg("sys", "agent · "+a.tool+" "+JSON.stringify(a.args||{})+" → "+(a.ok?"done":"failed: "+(a.error||"error"))); }
+            else if(ev.delta){ ansEl.textContent+=ev.delta; answer+=ev.delta; got=true; }
             else if(ev.reasoning || ev.thinking){ if(!thinkEl){ thinkEl=document.createElement("span"); thinkEl.className="think"; bubble.insertBefore(thinkEl, ansEl); } thinkEl.textContent+=(ev.reasoning||ev.thinking); }
             else if(ev.error){ ansEl.textContent=ev.error; got=true; }
             log.scrollTop=log.scrollHeight;
@@ -972,6 +975,48 @@ function buildNotebook(rec){
   loadList();
 }
 
+/* ====================== agent UI control ====================== */
+/* The backend agent can drive THIS desktop: it emits ui.open /
+   ui.close / ui.focus, the backend pushes them on /api/ui/events,
+   and we apply them live to the user's own windows. The frontend
+   reports its real window state back (POST /api/ui/state) so the
+   agent's ui.list tells the truth. */
+let uiStateTimer=null;
+function reportUiState(){
+  if(uiStateTimer) return;
+  uiStateTimer=setTimeout(()=>{
+    uiStateTimer=null;
+    const wins=Array.from(windows.values()).map(r=>({ app:r.appId, open:true, focused:r.el.classList.contains("focused") }));
+    fetch("/api/ui/state", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ windows:wins }) }).catch(()=>{});
+  }, 150);
+}
+function findWin(appId){ for(const rec of windows.values()){ if(rec.appId===appId) return rec; } return null; }
+function applyAgentUi(ev){
+  if(!ev || ev.type!=="ui") return;
+  const name=(APPS[ev.app] && APPS[ev.app].name) || ev.app;
+  if(ev.action==="close"){
+    const rec=findWin(ev.app);
+    if(rec){ closeWin(rec); toast("agent closed "+name); }
+    else toast("agent: "+name+" is not open");
+  } else if(ev.action==="open"){
+    openApp(ev.app); toast("agent opened "+name);
+  } else if(ev.action==="focus"){
+    const rec=findWin(ev.app);
+    if(rec){ restoreWin(rec); focusWin(rec); toast("agent focused "+name); }
+    else { openApp(ev.app); toast("agent opened "+name); }
+  }
+}
+function connectUiEvents(){
+  let es=null;
+  try{ es=new EventSource("/api/ui/events"); }catch(e){ return; }
+  es.onmessage=e=>{
+    let ev=null; try{ ev=JSON.parse(e.data); }catch(err){ return; }
+    if(ev && ev.type==="ui") applyAgentUi(ev);
+  };
+  /* EventSource reconnects on its own and resumes via
+     Last-Event-ID, which the backend replays from its backlog. */
+}
+
 /* ============================== boot ============================== */
 $("#launchBtn").addEventListener("click", ()=>openApp("launcher"));
 document.addEventListener("keydown", e=>{
@@ -983,8 +1028,10 @@ refreshDockApps();
 loadTheme();
 tickClock(); setInterval(tickClock, 1000);
 pollStatus(); setInterval(pollStatus, 5000);
+connectUiEvents();
 openApp("status");
 openApp("terminal");
+reportUiState();
 </script>
 </body>
 </html>

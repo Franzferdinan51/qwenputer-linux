@@ -17,7 +17,7 @@ codes noted per endpoint.
 | Concept | Real thing | Source in repo |
 |---|---|---|
 | Persistent store | Guest `/root` mirrored to host at `~/qwenputer-test/mind/root/` by `mindmirror`. API path `""` = store root = guest `/root`. The agent's PUT/GET/LIST/DEL tools act on guest `/root`; mindmirror syncs it to/from this directory. **Writes via this API edit the host mirror** — they reach the live guest on the next mindmirror restore/snapshot cycle, not instantly in guest RAM. | `chipformer/rv/mindmirror.py`, `dashboard._read_mind` |
-| Terminal | **liveterm is plain HTTP — no websockets.** `GET {TERM}/api/out?since=N → {"data","until"}`, `POST {TERM}/api/in {"data"}`, `GET {TERM}/api/stats`. Default `TERM=http://127.0.0.1:8951`. | `chipformer/rv/liveterm.py` |
+| Terminal / console | **Plain HTTP — no websockets.** `GET {TERM}/api/out?since=N → {"data","until"}`, `POST {TERM}/api/in {"data"}`, `GET {TERM}/api/stats`. Default `TERM=http://127.0.0.1:8951` (the RISC-V guest's liveterm). The console target is **configurable** (`QWENPUTER_TERM_BASE`): the desktop's machine target is switching to the x86 Qwenputer OS console, which speaks the same liveterm-style API on Robin — run the backend with e.g. `QWENPUTER_TERM_BASE=http://<robin>:8953` and the terminal proxy, `/api/status` (`term_base`) and the agent's `sys.run` all follow. | `chipformer/rv/liveterm.py` |
 | Seat / chat | OpenAI-compatible endpoint from the dashboard settings (`~/qwenputer-test/dash-settings.json`, default `http://127.0.0.1:1234`). Model resolved by the dashboard's builtin rule — the already-loaded qwen3.5-4b family member (`QWEN_FAMILY` overrides); the backend **never loads a model** and never silently substitutes one. | `dashboard.load_settings / resolve_model` (imported when a checkout is importable, else the same rule re-implemented) |
 
 Configuration (env): `QWENPUTER_STORE_ROOT`, `QWENPUTER_TERM_BASE`,
@@ -207,9 +207,114 @@ data: {"done": true}
 data: {"error": "brain unreachable: …"}           // seat down / model not loaded; stream then closes
 ```
 
-v1 scope note: this is seat-only streaming. The dashboard chat's
-`TASK:` guest-delegation (with `{"status": …}` / `{"retract": true}`
-events) is **not** in v1 — see open questions in RESULTS.md.
+Scope note: `/api/chat` is seat-only streaming (no tools). The
+desktop's chat window does **not** use it — it uses `/api/agent`
+below, which is the same seat with real UI + system control. The
+dashboard chat's `TASK:` guest-delegation is a separate, older
+mechanism and is not part of either endpoint.
+
+## POST /api/agent — the agent control loop
+
+The desktop agent: the seat model (resolved by the same
+Qwen4-first `resolve_seat` chain as chat) with **real UI and
+system control**. Request shape is identical to `/api/chat`
+(`{"messages": [...]}` or the `{"message": "..."}` shorthand).
+
+**Protocol.** The model emits structured action lines inside its
+reply text:
+
+```
+ACTION {"tool":"ui.close","args":{"app":"terminal"}}
+```
+
+The backend strips ACTION lines from the visible text, executes
+each action against the real desktop / console / store, appends
+the results to the conversation as a `TOOL RESULTS (real, from
+the machine)` user message, and asks the model to continue —
+looping until a reply contains no ACTION lines (that text is the
+final answer) or the **action budget (6 executed actions per
+turn)** is exhausted, after which one final answers-only
+completion is taken (ACTION lines in it are shown, never
+executed). Malformed ACTION lines are never executed; they stay
+visible text.
+
+**Tools** (the whole list — there is no arbitrary host shell in
+this layer; `sys.run` reaches the Qwenputer console only, never
+the Mac/Robin host shell):
+
+| Tool | Args | Effect |
+|---|---|---|
+| `ui.open` / `ui.close` / `ui.focus` | `{"app": "<id>"}` | Emit a UI event (see `/api/ui/events`); the user's open desktop applies it live. Ids: `terminal, chat, files, editor, notebook, calc, ask, agent, settings, status, launcher` (aliases like "terminal app", "file manager" are normalized). |
+| `ui.list` | `{}` | Windows the frontend last reported via `/api/ui/state`, plus the backend's optimistic updates from its own UI actions this turn. `{"reported": bool, "windows": [{"app","open","focused"}]}`. |
+| `sys.run` | `{"command": "<one line>"}` | Type one line into the console at `QWENPUTER_TERM_BASE` and capture the reply: ends at a fresh prompt (`agent>` / `~ #` / `#`), after 1.2 s of silence with output in hand, or at a 25 s deadline (`timed_out` says which). Echo + trailing prompt are stripped; output capped at 8000 chars. Multi-line commands and commands over 900 chars are refused (the guest tty truncates near 1021 chars). Result: `{"ok": true, "command", "output", "timed_out"}`. |
+| `files.list` | `{"path": ""}` | Same as `GET /api/files`. |
+| `files.read` | `{"path": "..."}` | Same as `GET /api/file`; content handed to the model is capped at 4000 chars (`truncated: true` when cut). |
+| `files.write` | `{"path": "...", "content": "..."}` | Same as `POST /api/file`. |
+| `apps.list` | `{}` | The launcher apps (ids + names), incl. agent-built apps and skills. |
+
+**Events** (SSE, same framing as `/api/chat`):
+
+```
+data: {"reasoning": "…", "thinking": "…"}        // seat thinking, both names
+data: {"action": {"tool": "ui.close", "args": {"app": "terminal"},
+                  "ok": true, "result": {...}, "ts": 1796…}}
+                                                  // one per EXECUTED action
+data: {"delta": "visible reply text"}
+data: {"done": true, "actions": [ …every action record this turn… ]}
+data: {"error": "brain unreachable: …"}           // seat down; done follows
+```
+
+Every executed action is also logged to the backend log
+(`[desktop-agent] <tool> <args> -> ok|ERROR …`) and kept in
+`/api/status` under `agent_actions` (last 10).
+
+**Parked honesty.** If the console target is down, the seat is
+never consulted: the stream is a single
+`{"delta": "<parked reply>", "parked": true}` followed by
+`{"done": true, "actions": [], "parked": true}`. The agent's
+system prompt states plainly that its tools are real and wired
+to the machine beside the chat; an agent that has a tool in its
+list and claims otherwise is wrong by construction.
+
+**Acceptance scenario** (covered by `AgentTest` with mocks; the
+live-test script is in desktop.md): user says *"close the
+terminal app"* → the model emits
+`ACTION {"tool":"ui.close","args":{"app":"terminal"}}` → the
+backend emits the UI event, the desktop closes its Terminal
+window with a toast, the result is fed back, and the model's
+final text confirms the close.
+
+## GET /api/ui/events?since=<id>&max_s=<seconds, default 300>
+
+SSE stream of agent-driven UI events, for the frontend to apply
+to the user's own desktop. Each event is sent with an `id:` line:
+
+```
+id: 7
+data: {"id": 7, "ts": 1796…, "type": "ui", "action": "close",
+       "app": "terminal", "source": "agent"}
+```
+
+`action` is `open` | `close` | `focus`. Reconnect with
+`?since=<last id>` or the standard `Last-Event-ID` header
+(EventSource sends it automatically) and the bus replays missed
+events from its 300-event backlog. `{"heartbeat": true}` every
+~15 s of silence; `{"done": true}` when `max_s` is reached.
+
+## GET /api/ui/state · POST /api/ui/state
+
+The frontend reports its real window state so the agent's
+`ui.list` tells the truth:
+
+```
+POST {"windows": [{"app": "terminal", "open": true, "focused": true}, …]}
+  -> {"ok": true, "windows": [ …sanitized… ]}   // unknown app ids are dropped
+GET  -> {"windows": [...], "reported": bool}
+```
+
+Only open windows are reported (`open: true`); the backend also
+updates this state optimistically when the agent itself drives
+the UI, so a `ui.list` later in the same turn sees the effect.
 
 ## GET /  (and /index.html)
 

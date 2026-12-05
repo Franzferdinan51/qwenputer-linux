@@ -13,7 +13,7 @@ parked, the desktop says so.
 |---|---|
 | `chipformer/rv/qwenputer-desktop.html` | The desktop itself: one self-contained HTML file (no external references), builder-made face. |
 | `chipformer/rv/desktop_backend.py` | Stdlib-only API server; serves the HTML at `/` and the API on the same origin. Full contract: [desktop-api.md](desktop-api.md). |
-| `chipformer/rv/test_desktop_backend.py` | 29 unit tests (fakes for terminal/seat/store). Wired into `experimental/x86-baremetal/qwenputer/check_all.sh` as Phase A0. |
+| `chipformer/rv/test_desktop_backend.py` | 47 unit tests (fakes for terminal/seat/store/console, incl. the agent loop). Wired into `experimental/x86-baremetal/qwenputer/check_all.sh` as Phase A0. |
 
 ## How it wires to the real systems
 
@@ -54,6 +54,61 @@ parked, the desktop says so.
   guest programs through the console; they are not browser toys.
   MicroPython, Doom and the bare-metal agent are proven elsewhere
   but **not installed in this guest**, so they are not listed.
+
+## The agent has hands — UI + system control
+
+The desktop chat talks to **the agent** (`POST /api/agent`, full
+protocol in [desktop-api.md](desktop-api.md)), not a bare seat.
+The model emits `ACTION {"tool":...,"args":{...}}` lines; the
+backend executes them against the real systems, feeds the results
+back, and loops (max 6 actions/turn) until the model answers in
+plain text. Tools: `ui.open/close/focus/list` (desktop windows —
+pushed live to the user's own desktop over `/api/ui/events` SSE,
+which applies them and toasts, e.g. "agent closed Terminal"),
+`sys.run` (one line on the Qwenputer console at
+`QWENPUTER_TERM_BASE`, output captured — **the Qwenputer console
+only, never a host shell**), `files.list/read/write` (the store),
+`apps.list`. Every executed action is logged
+(`[desktop-agent] …` in the backend log, last 10 in
+`/api/status.agent_actions`) and streamed to the chat window,
+which lists what the agent did under its reply. The frontend
+reports its real window state (`POST /api/ui/state`) so the
+agent's `ui.list` is ground truth. When the console target is
+down, `/api/agent` never consults the seat: it answers with the
+honest parked reply, exactly like chat always did.
+
+The agent's system prompt says, in plain words, that the
+computer beside the chat is real and the tools in its list are
+its hands — an agent denying them is wrong. (This layer exists
+because the pre-tool agent did exactly that: told "close the
+terminal app", it answered that it had no shell and no tools.)
+
+**Console target.** The backend's machine target is one env var,
+`QWENPUTER_TERM_BASE` — any liveterm-style console API
+(`/api/out`, `/api/in`, `/api/stats`). Default
+`http://127.0.0.1:8951` (RISC-V liveterm). For the x86 Qwenputer
+OS console on Robin, start the backend with
+`QWENPUTER_TERM_BASE=http://<robin>:8953`; terminal, status
+(`term_base`), and `sys.run` all follow.
+
+### Live-test script (acceptance)
+
+With the guest up (liveterm answering, desktop open in a
+browser, Terminal window open on the desktop):
+
+1. In Agent Chat, send: **close the terminal app**
+2. Expect, in order: a chat line `agent · ui.close
+   {"app":"terminal"} → done`; the Terminal window on *your*
+   desktop closes with the toast **"agent closed Terminal"**;
+   the agent's reply confirms the close. At no point may the
+   agent claim it lacks tools or a shell.
+3. Follow-ups that exercise the rest: "what windows are open?"
+   (`ui.list`), "open the files app" (`ui.open`), "run `calc
+   123456*789` on the machine" (`sys.run` → 97406784),
+   "save a note in the notebook folder" (`files.write`, then
+   check Files).
+4. Parked check: stop the console, send any message — the reply
+   must be the honest parked message, with no seat call.
 
 ## Run it (Mac rig, ~/qwenputer-test)
 

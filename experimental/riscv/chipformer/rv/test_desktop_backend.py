@@ -372,6 +372,311 @@ class BackendTest(unittest.TestCase):
         self.assertEqual(code, 404)
 
 
+class FakeConsole:
+    """A liveterm-shaped fake whose console actually answers:
+    `echo X` prints X and a fresh `agent> ` prompt, like the guest
+    shell; anything else prints ok. Echoes input like a UART."""
+
+    def __init__(self):
+        self.buf = "agent> "
+        self.sent = []
+        self._up = True
+
+    def up(self):
+        return self._up
+
+    def out_since(self, since=0):
+        if not self._up:
+            raise ConnectionError("fake console down")
+        return {"data": self.buf[since:], "until": len(self.buf)}
+
+    def stats(self):
+        return {"steps": 999, "out_bytes": len(self.buf),
+                "backend_model": "qwen4-fake"}
+
+    def send_input(self, data):
+        if not self._up:
+            raise ConnectionError("fake console down")
+        self.sent.append(data)
+        self.buf += data  # UART echo
+        cmd = data.strip()
+        if cmd.startswith("echo "):
+            self.buf += "\r\n" + cmd[5:] + "\r\nagent> "
+        elif cmd:
+            self.buf += "\r\nok\r\nagent> "
+        return True
+
+
+class ScriptedSeat:
+    """A seat whose stream() replays scripted replies (strings, or
+    callables of the message list) and records every call."""
+
+    open_streams = 0
+
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.calls = []
+
+    def tok_per_s(self):
+        return 0.0
+
+    def stream(self, messages):
+        self.calls.append([dict(m) for m in messages])
+        r = self.replies.pop(0) if self.replies else "done"
+        if callable(r):
+            r = r(messages)
+        yield {"delta": r}
+        yield {"done": True}
+
+
+def sse_body(url, payload):
+    r = urllib.request.Request(
+        url, method="POST", data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(r, timeout=30) as resp:
+        return resp.read().decode()
+
+
+def sse_events(body):
+    out = []
+    for chunk in body.split("\n\n"):
+        line = chunk.strip()
+        if line.startswith("data:"):
+            try:
+                out.append(json.loads(line[5:]))
+            except Exception:
+                pass
+    return out
+
+
+class ParseActionsTest(unittest.TestCase):
+    def test_two_actions_and_prose(self):
+        text = ('Doing it.\n'
+                'ACTION {"tool":"ui.close","args":{"app":"terminal"}}\n'
+                'ACTION {"tool":"ui.list"}\n'
+                'Almost there.')
+        visible, acts = db.parse_actions(text)
+        self.assertNotIn("ACTION", visible)
+        self.assertIn("Doing it.", visible)
+        self.assertEqual([a["tool"] for a in acts],
+                         ["ui.close", "ui.list"])
+        self.assertEqual(acts[0]["args"], {"app": "terminal"})
+        self.assertEqual(acts[1]["args"], {})
+
+    def test_malformed_action_line_stays_visible(self):
+        visible, acts = db.parse_actions('ACTION {not json}\nhi')
+        self.assertEqual(acts, [])
+        self.assertIn("ACTION {not json}", visible)
+
+    def test_normalize_ui_app_aliases(self):
+        self.assertEqual(db.normalize_ui_app("terminal"), "terminal")
+        self.assertEqual(db.normalize_ui_app("Terminal App"),
+                         "terminal")
+        self.assertEqual(db.normalize_ui_app("file manager"), "files")
+        self.assertIsNone(db.normalize_ui_app("spotify"))
+
+
+class AgentTest(unittest.TestCase):
+    """The agent control loop, end to end over HTTP with mocks."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = os.path.join(self.tmp.name, "mind", "root")
+        os.makedirs(root)
+        self.console = FakeConsole()
+        self.seat = ScriptedSeat([])
+        app = db.DesktopApp(
+            store=db.FileStore(root), term=self.console,
+            chat=self.seat,
+            theme=db.ThemeStore(os.path.join(self.tmp.name,
+                                             "desktop-settings.json")),
+            status_extra=lambda: {})
+        self.app = app
+        self.srv = db.create_server("127.0.0.1", 0, app)
+        self.port = self.srv.server_address[1]
+        self.t = threading.Thread(target=self.srv.serve_forever,
+                                  daemon=True)
+        self.t.start()
+        self.base = "http://127.0.0.1:%d" % self.port
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.tmp.cleanup()
+
+    def agent(self, text):
+        body = sse_body(self.base + "/api/agent", {"message": text})
+        return body, sse_events(body)
+
+    # -- THE acceptance scenario -------------------------------------
+    def test_close_terminal_app(self):
+        # frontend reports Terminal + Chat open
+        code, _ = req("POST", self.base + "/api/ui/state",
+                      {"windows": [
+                          {"app": "terminal", "open": True,
+                           "focused": True},
+                          {"app": "chat", "open": True,
+                           "focused": False}]})
+        self.assertEqual(code, 200)
+        self.seat.replies = [
+            'Closing it now.\n'
+            'ACTION {"tool":"ui.close","args":{"app":"terminal"}}',
+            "Done - the Terminal window is closed.",
+        ]
+        body, events = self.agent("close the terminal app")
+        actions = [e["action"] for e in events if "action" in e]
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(actions[0]["tool"], "ui.close")
+        self.assertEqual(actions[0]["args"], {"app": "terminal"})
+        self.assertTrue(actions[0]["ok"])
+        deltas = "".join(e.get("delta", "") for e in events)
+        self.assertIn("Terminal window is closed", deltas)
+        # the failure that prompted this layer must not recur
+        self.assertNotIn("don't have", body.lower())
+        self.assertNotIn("no shell", body.lower())
+        self.assertNotIn("no tools", body.lower())
+        done = [e for e in events if e.get("done")]
+        self.assertEqual(len(done), 1)
+        self.assertEqual(len(done[0]["actions"]), 1)
+        # the UI event is on the bus for the frontend to apply
+        backlog = self.app.ui_bus.backlog_since(0)
+        ui = [e for e in backlog if e["type"] == "ui"]
+        self.assertEqual(len(ui), 1)
+        self.assertEqual(ui[0]["action"], "close")
+        self.assertEqual(ui[0]["app"], "terminal")
+        # optimistic state: terminal now reads closed
+        wins = {w["app"]: w for w in self.app.ui_windows()}
+        self.assertFalse(wins["terminal"]["open"])
+        # the action was logged
+        self.assertEqual(self.app.action_log[-1]["tool"], "ui.close")
+
+    def test_ui_events_sse_replays_backlog(self):
+        self.app.ui_bus.emit("close", "terminal")
+        r = urllib.request.Request(
+            self.base + "/api/ui/events?since=0&max_s=5")
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            self.assertIn("text/event-stream",
+                          resp.headers.get("Content-Type", ""))
+            found = None
+            while True:
+                line = resp.readline()
+                if not line:
+                    break
+                if line.startswith(b"data:"):
+                    ev = json.loads(line[5:])
+                    if ev.get("type") == "ui":
+                        found = ev
+                        break
+            self.assertIsNotNone(found)
+            self.assertEqual(found["app"], "terminal")
+            self.assertEqual(found["action"], "close")
+
+    def test_ui_state_endpoints(self):
+        code, j = req("POST", self.base + "/api/ui/state",
+                      {"windows": [{"app": "files", "open": True,
+                                    "focused": True},
+                                   {"app": "bogus", "open": True}]})
+        self.assertEqual(code, 200)
+        self.assertEqual(len(j["windows"]), 1)  # bogus filtered out
+        code, j = req("GET", self.base + "/api/ui/state")
+        self.assertEqual(code, 200)
+        self.assertTrue(j["reported"])
+        self.assertEqual(j["windows"][0]["app"], "files")
+
+    # -- the loop -------------------------------------------------------
+    def test_tool_result_fed_back(self):
+        req("POST", self.base + "/api/ui/state",
+            {"windows": [{"app": "terminal", "open": True,
+                          "focused": False}]})
+        self.seat.replies = [
+            'ACTION {"tool":"ui.list"}',
+            "Terminal is open.",
+        ]
+        body, events = self.agent("what windows are open?")
+        self.assertEqual(len(self.seat.calls), 2)
+        second = self.seat.calls[1]
+        tool_msgs = [m["content"] for m in second
+                     if m.get("role") == "user"
+                     and "TOOL RESULTS (real" in m.get("content", "")]
+        self.assertEqual(len(tool_msgs), 1)
+        self.assertIn("terminal", tool_msgs[0])
+        deltas = "".join(e.get("delta", "") for e in events)
+        self.assertIn("Terminal is open", deltas)
+
+    def test_sys_run_against_mock_console(self):
+        self.seat.replies = [
+            'ACTION {"tool":"sys.run",'
+            '"args":{"command":"echo hello-qp"}}',
+            "It printed hello-qp.",
+        ]
+        body, events = self.agent("run echo hello-qp on the machine")
+        actions = [e["action"] for e in events if "action" in e]
+        self.assertEqual(len(actions), 1)
+        self.assertTrue(actions[0]["ok"])
+        self.assertEqual(actions[0]["result"]["output"], "hello-qp")
+        self.assertFalse(actions[0]["result"]["timed_out"])
+        self.assertIn("echo hello-qp\n", self.console.sent)
+
+    def test_run_console_direct(self):
+        r = self.app.run_console("echo direct-hit", timeout=5)
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["output"], "direct-hit")
+
+    def test_run_console_rejects_multiline(self):
+        rec = self.app.agent.execute(
+            {"tool": "sys.run", "args": {"command": "ls\nrm x"}})
+        self.assertFalse(rec["ok"])
+        self.assertIn("one line", rec["error"])
+        self.assertEqual(self.console.sent, [])
+
+    def test_files_write_via_agent(self):
+        self.seat.replies = [
+            'ACTION {"tool":"files.write","args":'
+            '{"path":"nb/agent-note.md","content":"agent was here"}}',
+            "Saved.",
+        ]
+        body, events = self.agent("save a note")
+        actions = [e["action"] for e in events if "action" in e]
+        self.assertTrue(actions[0]["ok"])
+        code, j = req("GET",
+                      self.base + "/api/file?path=nb/agent-note.md")
+        self.assertEqual(code, 200)
+        self.assertEqual(j["content"], "agent was here")
+
+    def test_unknown_tool_recovers(self):
+        self.seat.replies = [
+            'ACTION {"tool":"spotify.play","args":{}}',
+            "That tool does not exist; nothing played.",
+        ]
+        body, events = self.agent("play some music")
+        actions = [e["action"] for e in events if "action" in e]
+        self.assertEqual(len(actions), 1)
+        self.assertFalse(actions[0]["ok"])
+        self.assertIn("unknown tool", actions[0]["error"])
+        deltas = "".join(e.get("delta", "") for e in events)
+        self.assertIn("does not exist", deltas)
+
+    def test_action_budget_bounded(self):
+        self.seat.replies = [
+            lambda msgs: 'ACTION {"tool":"ui.list"}'] * 12
+        body, events = self.agent("keep listing forever")
+        actions = [e["action"] for e in events if "action" in e]
+        self.assertEqual(len(actions), db.AgentCore.MAX_ACTIONS)
+        done = [e for e in events if e.get("done")]
+        self.assertEqual(len(done), 1)
+        self.assertEqual(len(done[0]["actions"]),
+                         db.AgentCore.MAX_ACTIONS)
+
+    def test_parked_machine_honesty(self):
+        self.console._up = False
+        body, events = self.agent("close the terminal app")
+        self.assertEqual(self.seat.calls, [])  # seat never consulted
+        self.assertIn("parked", body.lower())
+        done = [e for e in events if e.get("done")]
+        self.assertEqual(len(done), 1)
+        self.assertTrue(done[0]["parked"])
+        self.assertEqual(done[0]["actions"], [])
+
+
 class ResolveSeatTest(unittest.TestCase):
     """'auto' seat resolution: Qwen4 preferred, qwen3.5-4b fallback."""
 
